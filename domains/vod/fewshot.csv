@@ -155,25 +155,85 @@ vod,找导演饺子,vod_person_search,"{ ""person_name"": [ ""饺子"" ] }",导�
 vod,饺子是导演,vod_person_search,"{ ""person_name"": [ ""饺子"" ] }",导演饺子,vod|vod_person_search|person_name
 vod,导演叫饺子,vod_person_search,"{ ""person_name"": [ ""饺子"" ] }",导演饺子,vod|vod_person_search|person_name
 vod,帮我打开昨天看的那部剧,vod_history,"{
-""category"": [""电视剧""],
-""time"": ""2026-08-23 00:00:00 TO 2026-08-23 23:59:59""
-}",打开我昨天看的那部剧,vod|vod_history|category;time
+  ""action"": ""play"",
+  ""query"": {
+    ""and"": [
+      {
+        ""field"": ""category"",
+        ""value"": ""电视剧""
+      },
+      {
+        ""field"": ""time"",
+        ""from"": ""2026-08-23 00:00:00"",
+        ""to"": ""2026-08-23 23:59:59""
+      }
+    ]
+  }
+}",打开我昨天看的那部剧,"vod|vod_history|action=play;query(and,category,time~)"
 vod,继续播放昨天看的那部剧,vod_history,"{
-""category"": [""电视剧""],
-""time"": ""2026-08-23 00:00:00 TO 2026-08-23 23:59:59""
-}",打开我昨天看的那部剧,vod|vod_history|category;time
+  ""action"": ""play"",
+  ""query"": {
+    ""and"": [
+      {
+        ""field"": ""category"",
+        ""value"": ""电视剧""
+      },
+      {
+        ""field"": ""time"",
+        ""from"": ""2026-08-23 00:00:00"",
+        ""to"": ""2026-08-23 23:59:59""
+      }
+    ]
+  }
+}",打开我昨天看的那部剧,"vod|vod_history|action=play;query(and,category,time~)"
 vod,我想看昨天看的那部剧,vod_history,"{
-""category"": [""电视剧""],
-""time"": ""2026-08-23 00:00:00 TO 2026-08-23 23:59:59""
-}",打开我昨天看的那部剧,vod|vod_history|category;time
+  ""action"": ""play"",
+  ""query"": {
+    ""and"": [
+      {
+        ""field"": ""category"",
+        ""value"": ""电视剧""
+      },
+      {
+        ""field"": ""time"",
+        ""from"": ""2026-08-23 00:00:00"",
+        ""to"": ""2026-08-23 23:59:59""
+      }
+    ]
+  }
+}",打开我昨天看的那部剧,"vod|vod_history|action=play;query(and,category,time~)"
 vod,把昨天看的那部剧打开,vod_history,"{
-""category"": [""电视剧""],
-""time"": ""2026-08-23 00:00:00 TO 2026-08-23 23:59:59""
-}",打开我昨天看的那部剧,vod|vod_history|category;time
+  ""action"": ""play"",
+  ""query"": {
+    ""and"": [
+      {
+        ""field"": ""category"",
+        ""value"": ""电视剧""
+      },
+      {
+        ""field"": ""time"",
+        ""from"": ""2026-08-23 00:00:00"",
+        ""to"": ""2026-08-23 23:59:59""
+      }
+    ]
+  }
+}",打开我昨天看的那部剧,"vod|vod_history|action=play;query(and,category,time~)"
 vod,昨天看的那部剧，打开它,vod_history,"{
-""category"": [""电视剧""],
-""time"": ""2026-08-23 00:00:00 TO 2026-08-23 23:59:59""
-}",打开我昨天看的那部剧,vod|vod_history|category;time
+  ""action"": ""play"",
+  ""query"": {
+    ""and"": [
+      {
+        ""field"": ""category"",
+        ""value"": ""电视剧""
+      },
+      {
+        ""field"": ""time"",
+        ""from"": ""2026-08-23 00:00:00"",
+        ""to"": ""2026-08-23 23:59:59""
+      }
+    ]
+  }
+}",打开我昨天看的那部剧,"vod|vod_history|action=play;query(and,category,time~)"
 vod,大雪天想躺平追剧，帮我推荐几部,vod_fuzzy_search,{},大雪天想躺平追剧，给我推荐几部吧,vod|vod_fuzzy_search|
 vod,大雪天想躺平追剧，请给我推荐几部,vod_fuzzy_search,{},大雪天想躺平追剧，给我推荐几部吧,vod|vod_fuzzy_search|
 vod,大雪天想躺平追剧，给我推荐几部行吗,vod_fuzzy_search,{},大雪天想躺平追剧，给我推荐几部吧,vod|vod_fuzzy_search|
@@ -2103,65 +2163,219 @@ vod,帮我推荐一下大家都在看的热门剧,vod_search_all,"{""action"": "
 vod,大家都在看的热门剧，推荐一下,vod_search_all,"{""action"": ""search"", ""query"": {""field"": ""category"", ""value"": ""电视剧""}, ""sort"": {""hot"": {""order"": ""desc""}}}",大家都在看的热门剧推荐一下,vod|vod_search_all|action=search;query(category);sort(hot)
 vod,推荐一下大家都在看的热门剧呗,vod_search_all,"{""action"": ""search"", ""query"": {""field"": ""category"", ""value"": ""电视剧""}, ""sort"": {""hot"": {""order"": ""desc""}}}",大家都在看的热门剧推荐一下,vod|vod_search_all|action=search;query(category);sort(hot)
 vod,我想看大家都在看的热门剧，推荐一下,vod_search_all,"{""action"": ""search"", ""query"": {""field"": ""category"", ""value"": ""电视剧""}, ""sort"": {""hot"": {""order"": ""desc""}}}",大家都在看的热门剧推荐一下,vod|vod_search_all|action=search;query(category);sort(hot)
-vod,我最近看过的电视剧,vod_history,"{""category"": [""电视剧""]}",最近看过的电视剧,vod|vod_history|category
-vod,最近我看过的电视剧,vod_history,"{""category"": [""电视剧""]}",最近看过的电视剧,vod|vod_history|category
-vod,我最近看过的电视剧有哪些,vod_history,"{""category"": [""电视剧""]}",最近看过的电视剧,vod|vod_history|category
-vod,最近看过的电视剧有哪些,vod_history,"{""category"": [""电视剧""]}",最近看过的电视剧,vod|vod_history|category
+vod,我最近看过的电视剧,vod_history,"{
+  ""action"": ""search"",
+  ""query"": {
+    ""field"": ""category"",
+    ""value"": ""电视剧""
+  }
+}",最近看过的电视剧,vod|vod_history|action=search;query(category)
+vod,最近我看过的电视剧,vod_history,"{
+  ""action"": ""search"",
+  ""query"": {
+    ""field"": ""category"",
+    ""value"": ""电视剧""
+  }
+}",最近看过的电视剧,vod|vod_history|action=search;query(category)
+vod,我最近看过的电视剧有哪些,vod_history,"{
+  ""action"": ""search"",
+  ""query"": {
+    ""field"": ""category"",
+    ""value"": ""电视剧""
+  }
+}",最近看过的电视剧,vod|vod_history|action=search;query(category)
+vod,最近看过的电视剧有哪些,vod_history,"{
+  ""action"": ""search"",
+  ""query"": {
+    ""field"": ""category"",
+    ""value"": ""电视剧""
+  }
+}",最近看过的电视剧,vod|vod_history|action=search;query(category)
 vod,继续播放刚才看的电影,vod_history,"{
-""category"": [""电影""]
-}",播放刚才看的电影,vod|vod_history|category
+  ""action"": ""play"",
+  ""query"": {
+    ""field"": ""category"",
+    ""value"": ""电影""
+  }
+}",播放刚才看的电影,vod|vod_history|action=play;query(category)
 vod,把刚才看的电影接着放,vod_history,"{
-""category"": [""电影""]
-}",播放刚才看的电影,vod|vod_history|category
+  ""action"": ""play"",
+  ""query"": {
+    ""field"": ""category"",
+    ""value"": ""电影""
+  }
+}",播放刚才看的电影,vod|vod_history|action=play;query(category)
 vod,重播刚才看的那部电影,vod_history,"{
-""category"": [""电影""]
-}",播放刚才看的电影,vod|vod_history|category
+  ""action"": ""play"",
+  ""query"": {
+    ""field"": ""category"",
+    ""value"": ""电影""
+  }
+}",播放刚才看的电影,vod|vod_history|action=play;query(category)
 vod,刚才看的电影再放一遍,vod_history,"{
-""category"": [""电影""]
-}",播放刚才看的电影,vod|vod_history|category
+  ""action"": ""play"",
+  ""query"": {
+    ""field"": ""category"",
+    ""value"": ""电影""
+  }
+}",播放刚才看的电影,vod|vod_history|action=play;query(category)
 vod,继续看刚才那部电影,vod_history,"{
-""category"": [""电影""]
-}",播放刚才看的电影,vod|vod_history|category
+  ""action"": ""play"",
+  ""query"": {
+    ""field"": ""category"",
+    ""value"": ""电影""
+  }
+}",播放刚才看的电影,vod|vod_history|action=play;query(category)
 vod,接着放我上次看的电影,vod_history,"{
-""category"": [""电影""]
-}",继续播我上一次看的电影,vod|vod_history|category
+  ""action"": ""play"",
+  ""query"": {
+    ""field"": ""category"",
+    ""value"": ""电影""
+  }
+}",继续播我上一次看的电影,vod|vod_history|action=play;query(category)
 vod,把我刚才看的电影继续播放,vod_history,"{
-""category"": [""电影""]
-}",继续播我上一次看的电影,vod|vod_history|category
+  ""action"": ""play"",
+  ""query"": {
+    ""field"": ""category"",
+    ""value"": ""电影""
+  }
+}",继续播我上一次看的电影,vod|vod_history|action=play;query(category)
 vod,继续播放我上次看的电影,vod_history,"{
-""category"": [""电影""]
-}",继续播我上一次看的电影,vod|vod_history|category
+  ""action"": ""play"",
+  ""query"": {
+    ""field"": ""category"",
+    ""value"": ""电影""
+  }
+}",继续播我上一次看的电影,vod|vod_history|action=play;query(category)
 vod,把我上次看的电影接着放,vod_history,"{
-""category"": [""电影""]
-}",继续播我上一次看的电影,vod|vod_history|category
+  ""action"": ""play"",
+  ""query"": {
+    ""field"": ""category"",
+    ""value"": ""电影""
+  }
+}",继续播我上一次看的电影,vod|vod_history|action=play;query(category)
 vod,继续放我上次看的电影,vod_history,"{
-""category"": [""电影""]
-}",继续播我上一次看的电影,vod|vod_history|category
+  ""action"": ""play"",
+  ""query"": {
+    ""field"": ""category"",
+    ""value"": ""电影""
+  }
+}",继续播我上一次看的电影,vod|vod_history|action=play;query(category)
 vod,把昨天的纪录片放一下,vod_history,"{
-""category"": [""纪录片""],
-""time"": ""2026-08-23 00:00:00 TO 2026-08-23 23:59:59""
-}",播放昨天的纪录片,vod|vod_history|category;time
+  ""action"": ""play"",
+  ""query"": {
+    ""and"": [
+      {
+        ""field"": ""category"",
+        ""value"": ""纪录片""
+      },
+      {
+        ""field"": ""time"",
+        ""from"": ""2026-08-23 00:00:00"",
+        ""to"": ""2026-08-23 23:59:59""
+      }
+    ]
+  }
+}",播放昨天的纪录片,"vod|vod_history|action=play;query(and,category,time~)"
 vod,我想看昨天播出的纪录片,vod_history,"{
-""category"": [""纪录片""],
-""time"": ""2026-08-23 00:00:00 TO 2026-08-23 23:59:59""
-}",播放昨天的纪录片,vod|vod_history|category;time
+  ""action"": ""play"",
+  ""query"": {
+    ""and"": [
+      {
+        ""field"": ""category"",
+        ""value"": ""纪录片""
+      },
+      {
+        ""field"": ""time"",
+        ""from"": ""2026-08-23 00:00:00"",
+        ""to"": ""2026-08-23 23:59:59""
+      }
+    ]
+  }
+}",播放昨天的纪录片,"vod|vod_history|action=play;query(and,category,time~)"
 vod,帮我播放昨天那部纪录片,vod_history,"{
-""category"": [""纪录片""],
-""time"": ""2026-08-23 00:00:00 TO 2026-08-23 23:59:59""
-}",播放昨天的纪录片,vod|vod_history|category;time
+  ""action"": ""play"",
+  ""query"": {
+    ""and"": [
+      {
+        ""field"": ""category"",
+        ""value"": ""纪录片""
+      },
+      {
+        ""field"": ""time"",
+        ""from"": ""2026-08-23 00:00:00"",
+        ""to"": ""2026-08-23 23:59:59""
+      }
+    ]
+  }
+}",播放昨天的纪录片,"vod|vod_history|action=play;query(and,category,time~)"
 vod,打开昨天的纪录片,vod_history,"{
-""category"": [""纪录片""],
-""time"": ""2026-08-23 00:00:00 TO 2026-08-23 23:59:59""
-}",播放昨天的纪录片,vod|vod_history|category;time
+  ""action"": ""play"",
+  ""query"": {
+    ""and"": [
+      {
+        ""field"": ""category"",
+        ""value"": ""纪录片""
+      },
+      {
+        ""field"": ""time"",
+        ""from"": ""2026-08-23 00:00:00"",
+        ""to"": ""2026-08-23 23:59:59""
+      }
+    ]
+  }
+}",播放昨天的纪录片,"vod|vod_history|action=play;query(and,category,time~)"
 vod,来，放昨天的纪录片,vod_history,"{
-""category"": [""纪录片""],
-""time"": ""2026-08-23 00:00:00 TO 2026-08-23 23:59:59""
-}",播放昨天的纪录片,vod|vod_history|category;time
-vod,播放我最近看过的综艺节目,vod_history,"{""category"": [""综艺""]}",打开我近期播过的综艺节目,vod|vod_history|category
-vod,打开我近期追过的综艺,vod_history,"{""category"": [""综艺""]}",打开我近期播过的综艺节目,vod|vod_history|category
-vod,我想看最近播放过的综艺节目,vod_history,"{""category"": [""综艺""]}",打开我近期播过的综艺节目,vod|vod_history|category
-vod,调出我近期看过的综艺,vod_history,"{""category"": [""综艺""]}",打开我近期播过的综艺节目,vod|vod_history|category
-vod,打开我最近看过的综艺节目,vod_history,"{""category"": [""综艺""]}",打开我近期播过的综艺节目,vod|vod_history|category
+  ""action"": ""play"",
+  ""query"": {
+    ""and"": [
+      {
+        ""field"": ""category"",
+        ""value"": ""纪录片""
+      },
+      {
+        ""field"": ""time"",
+        ""from"": ""2026-08-23 00:00:00"",
+        ""to"": ""2026-08-23 23:59:59""
+      }
+    ]
+  }
+}",播放昨天的纪录片,"vod|vod_history|action=play;query(and,category,time~)"
+vod,播放我最近看过的综艺节目,vod_history,"{
+  ""action"": ""play"",
+  ""query"": {
+    ""field"": ""category"",
+    ""value"": ""综艺""
+  }
+}",打开我近期播过的综艺节目,vod|vod_history|action=play;query(category)
+vod,打开我近期追过的综艺,vod_history,"{
+  ""action"": ""play"",
+  ""query"": {
+    ""field"": ""category"",
+    ""value"": ""综艺""
+  }
+}",打开我近期播过的综艺节目,vod|vod_history|action=play;query(category)
+vod,我想看最近播放过的综艺节目,vod_history,"{
+  ""action"": ""play"",
+  ""query"": {
+    ""field"": ""category"",
+    ""value"": ""综艺""
+  }
+}",打开我近期播过的综艺节目,vod|vod_history|action=play;query(category)
+vod,调出我近期看过的综艺,vod_history,"{
+  ""action"": ""play"",
+  ""query"": {
+    ""field"": ""category"",
+    ""value"": ""综艺""
+  }
+}",打开我近期播过的综艺节目,vod|vod_history|action=play;query(category)
+vod,打开我最近看过的综艺节目,vod_history,"{
+  ""action"": ""play"",
+  ""query"": {
+    ""field"": ""category"",
+    ""value"": ""综艺""
+  }
+}",打开我近期播过的综艺节目,vod|vod_history|action=play;query(category)
 vod,请播放刘德华友情出演的影片,vod_search_all,"{""action"": ""search"", ""query"": {""and"": [{""field"": ""actor"", ""value"": ""刘德华""}, {""field"": ""category"", ""value"": ""电影""}]}}",刘德华友情出演的影片,"vod|vod_search_all|action=search;query(actor,and,category)"
 vod,我想看刘德华友情出演的影片,vod_search_all,"{""action"": ""search"", ""query"": {""and"": [{""field"": ""actor"", ""value"": ""刘德华""}, {""field"": ""category"", ""value"": ""电影""}]}}",刘德华友情出演的影片,"vod|vod_search_all|action=search;query(actor,and,category)"
 vod,帮我找刘德华友情出演的影片,vod_search_all,"{""action"": ""search"", ""query"": {""and"": [{""field"": ""actor"", ""value"": ""刘德华""}, {""field"": ""category"", ""value"": ""电影""}]}}",刘德华友情出演的影片,"vod|vod_search_all|action=search;query(actor,and,category)"

@@ -389,6 +389,8 @@ _REL_DAY = {"前天": -2, "昨天": -1, "昨日": -1, "今天": 0, "今日": 0, 
 _RE_WEEKDAY = re.compile(r"((?<!一)下|上|本|这)?(?:周|星期|礼拜)([一二三四五六日天])")
 _RE_WEEK = re.compile(r"((?<!一)下|上|本|这)(?:周|星期|礼拜)(?![一二三四五六日天末])")
 _RE_DATE8 = re.compile(r"(?<!\d)(20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))(?!\d)")
+# history 工具的观看时间 time 用 yyyy-MM-dd（如 "2026-08-23 00:00:00"），与 yyyyMMdd 同口径换算
+_RE_DATE10 = re.compile(r"(?<!\d)(20\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]))(?!\d)")
 
 
 def _rel_dates(query: str, today: datetime.date) -> list[datetime.date] | None:
@@ -418,16 +420,19 @@ def _rebase_dates(text: str, now: datetime.date | None) -> str:
     new = _rel_dates(q, now)
     if new is None:
         return text
-    found = set(_RE_DATE8.findall(plan))
+    found = set(_RE_DATE8.findall(plan)) | set(_RE_DATE10.findall(plan))
     if not found:
         return text
     for base in _LIB_BASES:
         old = _rel_dates(q, base)
         if old is None or len(old) != len(new):
             continue
-        mp = {o.strftime("%Y%m%d"): n.strftime("%Y%m%d") for o, n in zip(old, new)}
+        mp = {}
+        for fmt in ("%Y%m%d", "%Y-%m-%d"):
+            mp.update({o.strftime(fmt): n.strftime(fmt) for o, n in zip(old, new)})
         if any(k in found for k in mp):
-            return head + "\n" + _RE_DATE8.sub(lambda m: mp.get(m.group(1), m.group(1)), plan)
+            sub = lambda m: mp.get(m.group(1), m.group(1))  # noqa: E731
+            return head + "\n" + _RE_DATE10.sub(sub, _RE_DATE8.sub(sub, plan))
     return text
 
 

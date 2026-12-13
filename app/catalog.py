@@ -415,7 +415,7 @@ _PURPOSE: dict[str, str] = {
     "vod:vod_fuzzy_search": "影视模糊/描述性检索（剧情、台词、片段、名场面、情绪主题，提不出明确槽位时）",
     "vod:vod_relate_search": "找与某影视作品/演员/导演相似的内容",
     "vod:vod_personalized_search": "按我的喜好/观看记录推荐影视",
-    "vod:vod_history": "影视观看历史",
+    "vod:vod_history": "影视观看历史的查看(search)/起播(play)",
     "vod:vod_person_search": "只报明星名、查人物介绍",
     "vod:fan_knowledge_agent": "影视知识问答（作品/人物属性、剧情疑问）",
 }
@@ -424,7 +424,8 @@ _INDEX_HEAD = """【参数语法】query 为检索树：叶子 {"field":F,"value
 范围叶子 {"field":F,"from":A,"to":B}（开放端填 "*"）；布尔节点 {"and":[…]} / {"or":[…]} / {"not":[…]} 可嵌套；field 只能取该工具列出的字段。
 sort 形如 {"hot":{"order":"desc"}}（键 rate/hot/new/play）。状态字段值为字符串，如 is_fee "0"=免费 "1"=付费。
 【时间格式】release_time 用 yyyyMMdd；sport_time 用 yyyyMMdd，sport_time_range 用 "yyyyMMdd HH:mm:ss"；
-各 history 工具的 time 用 "yyyy-MM-dd HH:mm:ss TO yyyy-MM-dd HH:mm:ss"。字段详细取值见下文「相关工具详情 / 相似示例」（若有）。"""
+vod_history 的观看时间写成 query 里的范围叶子 {"field":"time","from":"yyyy-MM-dd HH:mm:ss","to":"yyyy-MM-dd HH:mm:ss"}；
+其他 history 工具的 time 用 "yyyy-MM-dd HH:mm:ss TO yyyy-MM-dd HH:mm:ss"。字段详细取值见下文「相关工具详情 / 相似示例」（若有）。"""
 
 
 def _sig_l4(schema: dict[str, Any], drop: frozenset[str]) -> str:
