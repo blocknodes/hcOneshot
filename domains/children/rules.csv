@@ -1,0 +1,30 @@
+id,domain,priority,match,require,exclude,entity,text
+children_search,children,1,少儿|儿童|孩子|宝宝|宝贝|幼儿|小朋友|早教|启蒙|儿歌|绘本|动画|动漫|卡通|童话|汪汪队|佩奇|熊出没|喜羊羊|超级飞侠|奥特曼|贝瓦|宝宝巴士|巧虎|海底小纵队|猪猪侠|小马宝莉|迪迦|葫芦娃|托马斯|布鲁伊|巴巴爸爸|小猪|艾莎|冰雪奇缘|芭比|变形警车,,(?<!视)听|收听,少儿,"【口径提示：少儿检索（children:educ_search_all / educ_relate_search）】
+- 参数只有 query（及可选 sort）：不要加 action。用户说「热门/热播/比较火」→ sort {""hot"":{""order"":""desc""}}；「新的/最新」→ {""new"":{""order"":""desc""}}；「高分」→ {""rate"":{""order"":""desc""}}；没说就不加 sort。
+- content_type 只在用户明确说了「动画/动画片/卡通」时才加，且只填一个值（动画/动画片→""动画""，卡通→""卡通""），
+  不要用 values/or 展开；只说片名时不要补 content_type。
+- 用户说「动漫」→ {""field"":""children_second_genre"",""value"":""动漫""}，不用 content_type。
+- 「XX年以后/之后/至今」→ release_time {""from"":""XX0101"",""to"":""*""}。
+- language 按用户说法：说「XX版」→ 国语版/英文版/日语版（中文版→国语版，英语版→英文版，日文版→日语版）；
+  只说「英语/日语」→ 英语/日语。排除语言（「不要英语的」）用 {""not"":{""field"":""language"",""value"":""英语""}}。
+- title 只填作品名本身，去掉「的视频/的故事/全屏播放/开始/所有」等动作或修饰词；不要擅自补全或改写片名。
+- 只报一个角色名（光头强、小丸子、jojo 等可能是角色也可能是片名）→ {""or"":[{""field"":""role"",...},{""field"":""title"",...}]}。
+- 不要使用目录里没有的字段（如 rate、channel、is_over）；用户的评分/频道条件无对应字段就不传。
+例：23年以后的动画 → {""query"":{""and"":[{""field"":""content_type"",""value"":""动画""},{""field"":""release_time"",""from"":""20230101"",""to"":""*""}]}}
+例：播放彼得兔 → {""query"":{""field"":""title"",""value"":""彼得兔""}}"
+children_play_vs_qa,children,2,少儿|儿童|孩子|宝宝|宝贝|幼儿|小朋友|早教|启蒙|儿歌|绘本|动画|动漫|卡通|童话|汪汪队|佩奇|熊出没|喜羊羊|超级飞侠|奥特曼|贝瓦|宝宝巴士|巧虎|海底小纵队|猪猪侠|小马宝莉|迪迦|葫芦娃|托马斯|布鲁伊|巴巴爸爸|小猪|艾莎|冰雪奇缘|芭比|变形警车,,(?<!视)听|收听,少儿,"【口径提示：少儿 播放 vs 知识问答】
+- 「播放/看/放/打开/来一集/我要看/我想看 + 少儿片名、角色或内容」（含「免费的」「vip」「英文版」等修饰）是媒资检索 → children:educ_search_all，不要走 fan_knowledge_agent。
+- 只有在问作品的属性/知识时（叫什么名字、有哪些角色、适合几岁、讲的是什么、有什么特点、一共多少集）才是问答 → children:educ_fuzzy_search 或 children:fan_knowledge_agent。
+- 年龄写成区间：「N岁」→ {""field"":""age_range"",""from"":""N"",""to"":""N""}；「N到M岁」→ from N to M；「小学生」→ from 6 to 12；不要写成 value。"
+educ_history_title_to_search,children,1,"看过|刚才看|刚刚看|上次看|上一次|前天看|昨天看|以前看|之前看|最近.{0,3}天.{0,2}看|返回刚才|刚看",动画|动漫|卡通|汪汪队|父与子|啦咘啦哆|玛莎和熊|百变工程车|救援队|樱桃小丸子|托马斯|佩奇|熊出没|喜羊羊|超级飞侠|奥特曼|巧虎|海底小纵队|猪猪侠|小马宝莉|宝宝|儿童|少儿,,,"【口径提示：少儿「看过的XX」→ 历史（children:educ_history）】
+- 用户说「以前看过的/刚才看的/上次看的/上一次播放的/前天看的/最近几天看的」XX，即使带了具体作品名，也用 educ_history，不要用 educ_search_all；作品名不传参。
+- 只有带明确日期（昨天/前天/上星期三/一周内）才传 time，按【当前时间】换算成 ""yyyy-MM-dd 00:00:00 TO yyyy-MM-dd 23:59:59""；刚才/上次/以前/最近 不传 time，params 为 {}。
+例：播放以前看过的父与子 → educ_history {}
+例：返回刚才看的那个汪汪队 → educ_history {}
+例：我要上一次播放的玛莎和熊 → educ_history {}
+例：放我前天看的百变工程车超级救援队 → educ_history {""time"":""<前天> 00:00:00 TO <前天> 23:59:59""}
+- 「小时候看过的…叫什么」是问片名，不是历史 → educ_fuzzy_search {}。"
+educ_derive_fuzzy,children,1,衍生作品|衍生品|衍生的,,,,【口径提示：少儿衍生作品】问「XX的衍生作品/衍生系列有哪些」是描述性/关联查找，用 educ_fuzzy_search（参数 query=用户原话），不要用 educ_search_all。
+educ_and_form,children,2,古诗,搞笑|古诗,,,"【口径提示：少儿同字段多值】同一字段的多个取值用 {""field"":..,""values"":[..],""operator"":""and|or""}，不同字段用 and 组合。「搞笑古诗」→ children_third_genre 多值（古诗归一为「古诗词」）。
+例：请播放搞笑古诗 → educ_search_all {""query"":{""field"":""children_third_genre"",""values"":[""搞笑"",""古诗词""],""operator"":""and""}}
+例：幼儿绘本故事 → educ_search_all {""query"":{""field"":""children_second_genre"",""values"":[""绘本"",""故事""],""operator"":""and""}}"

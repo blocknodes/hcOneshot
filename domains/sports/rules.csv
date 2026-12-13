@@ -1,0 +1,8 @@
+id,domain,priority,match,require,exclude,entity,text
+sports_team,sports,3,"^[\u4e00-\u9fa5A-Za-z0-9·\s]{2,12}队$",,少儿|儿童|孩子|宝宝|宝贝|幼儿|小朋友|早教|启蒙|儿歌|绘本|动画|动漫|卡通|童话|汪汪队|佩奇|熊出没|喜羊羊|超级飞侠|奥特曼|贝瓦|宝宝巴士|巧虎|海底小纵队|猪猪侠|小马宝莉|迪迦|葫芦娃|托马斯|布鲁伊|巴巴爸爸|小猪|艾莎|冰雪奇缘|芭比|变形警车|小队|纵队|立大功|护卫队|战队|救援|神探|探险|特工|巡逻|超人,,【口径提示：只报球队名】用户只说一个球队名（如「XX队」）时是查球队资料 → sports:sports_team_search（sport_team 填原话的队名），不要用 sports_vod_search / sports_match_search。
+sports_reserve_single,sports,1,"预约.{0,12}(?:决赛|半决赛|比赛|联赛|赛)|(?:决赛|比赛).{0,6}预约",,,,"【口径提示：体育预约】预约赛事只输出一步 sports_match_reservation，不要追加 fan_knowledge_agent 等其他步骤。
+- 只说日期（明天/后天/12月8日）→ {""field"":""sport_time"",""value"":""<yyyyMMdd>""}；带具体钟点（今天晚上7点35）→ {""field"":""sport_time_range"",""from"":""<yyyyMMdd> 19:35:00"",""to"":""<yyyyMMdd> 20:35:00""}（to = 开始时刻 + 1 小时）。
+- 赛事名→sport_game，阶段（决赛/半决赛）→sport_competition_phase，用 and 组合。
+例：预约中超今天晚上7点35决赛 → {""query"":{""and"":[{""field"":""sport_competition_phase"",""value"":""决赛""},{""field"":""sport_game"",""value"":""中超""},{""field"":""sport_time_range"",""from"":""<今天yyyyMMdd> 19:35:00"",""to"":""<今天yyyyMMdd> 20:35:00""}]}}"
+sports_no_infer_name,sports,1,[男女]单|[男女]双|混双,,,,"【口径提示：体育项目名】「女单/男单/混双」只是细分项，不要据此推断并添加 sport_name（如乒乓球/网球）；用户没明说项目名就不传 sport_name。
+例：名古屋亚运会女单决赛 → sports_match_search {""query"":{""and"":[{""field"":""sport_competition_phase"",""value"":""决赛""},{""field"":""sport_game"",""value"":""亚运会""}]}}"

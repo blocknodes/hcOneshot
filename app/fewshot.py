@@ -19,10 +19,11 @@ import logging
 import math
 import re
 import threading
+from typing import Any
 from pathlib import Path
 
-from . import device_schema
 from .config import _BASE, get_settings
+from . import domains
 
 logger = logging.getLogger("hcOneshot.fewshot")
 
@@ -80,25 +81,31 @@ _RLIB_PATH = ""
 
 
 def _rule_lib() -> list[dict] | None:
-    """规则库（CSV 列 id,domain,priority,match,require,exclude,entity,text）；未配置或失败返回 None。"""
+    """规则库：合并各启用域的 domains/<域>/rules.csv（列 id,domain,priority,match,require,exclude,entity,text）。
+
+    关闭（HC_FEWSHOT_RULES_ENABLED=0）或一行都没读到 → None，调用方退回内置 _RULES。
+    """
     global _RLIB, _RLIB_PATH
-    lib = (get_settings().fewshot_rules_lib or "").strip()
-    if not lib:
+    if not get_settings().fewshot_rules_enabled:
         return None
-    path = Path(lib) if Path(lib).is_absolute() else _BASE / lib
+    paths = domains.enabled_paths("rules.csv")
+    if not paths:
+        return None
+    key = ",".join(str(p) for p in paths)
     with _LOCK:
-        if _RLIB is None or _RLIB_PATH != str(path):
+        if _RLIB is None or _RLIB_PATH != key:
             try:
                 rows = []
-                for r in csv.DictReader(open(path, encoding="utf-8-sig")):
-                    rows.append({"id": r["id"], "priority": int(r.get("priority") or 9),
-                                 "match": re.compile(r["match"]) if r.get("match") else None,
-                                 "require": re.compile(r["require"]) if r.get("require") else None,
-                                 "exclude": re.compile(r["exclude"]) if r.get("exclude") else None,
-                                 "entity": {t for t in (r.get("entity") or "").split("|") if t},
-                                 "text": r["text"].strip()})
-                _RLIB, _RLIB_PATH = sorted(rows, key=lambda x: x["priority"]), str(path)
-                logger.info("规则库载入：%s（%d 条）", path, len(rows))
+                for path in paths:
+                    for r in csv.DictReader(open(path, encoding="utf-8-sig")):
+                        rows.append({"id": r["id"], "priority": int(r.get("priority") or 9),
+                                     "match": re.compile(r["match"]) if r.get("match") else None,
+                                     "require": re.compile(r["require"]) if r.get("require") else None,
+                                     "exclude": re.compile(r["exclude"]) if r.get("exclude") else None,
+                                     "entity": {t for t in (r.get("entity") or "").split("|") if t},
+                                     "text": r["text"].strip()})
+                _RLIB, _RLIB_PATH = sorted(rows, key=lambda x: x["priority"]), key
+                logger.info("规则库载入：%s（%d 条）", key, len(rows))
             except (OSError, csv.Error, re.error, KeyError) as exc:
                 logger.warning("规则库载入失败（退回内置规则）：%s", exc)
                 return None
@@ -154,9 +161,9 @@ class _Index:
         import jieba
         jieba.setLogLevel(60)
         self.docs: list[dict] = []
-        virtual = get_settings().device_virtual
-        skipped = 0
-        for r in csv.DictReader(open(path, encoding="utf-8-sig")):
+        paths = path if isinstance(path, (list, tuple)) else [path]
+        rows = (r for p in paths for r in csv.DictReader(open(p, encoding="utf-8-sig")))
+        for r in rows:
             d = _DOMAIN.get((r.get("domain") or "").strip())
             tool = _TOOL_ALIAS.get((r.get("tool") or "").strip(), (r.get("tool") or "").strip())
             q = (r.get("query") or "").strip()
@@ -167,17 +174,11 @@ class _Index:
                 params = json.loads(tp) if tp else {}
             except json.JSONDecodeError:
                 continue
-            if d == "device" and virtual:
-                params = device_schema.virtualize_params(tool, params)
-                if params is None:                # 虚拟 schema 无法表示的示例不进库
-                    skipped += 1
-                    continue
             plan = [{"q": q, "d": d, "vt": f"{d}:{tool}", "params": params}]
             # seed：同一种子的改写家族共用，检索时每个家族只取一条（缺列时退化为 query 本身）
             self.docs.append({"q": q, "qn": _nq(q), "seed": _nq(r.get("seed_query") or q),
+                              "pattern": (r.get("pattern") or "").strip(),
                               "text": f"用户：{q}\n{json.dumps(plan, ensure_ascii=False, separators=(',', ':'))}"})
-        if skipped:
-            logger.info("设备虚拟 schema：%d 条设备示例无法表示，已跳过", skipped)
         self.tf = [collections.Counter(_tok(d["q"])) for d in self.docs]
         self.len = [sum(t.values()) for t in self.tf]
         self.avg = sum(self.len) / max(1, len(self.len))
@@ -244,16 +245,21 @@ _ENT_LABEL = {"歌曲": "歌曲（音乐域点歌）", "歌手": "歌手（音�
 
 
 class _EntityDict:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, paths: Path | list[Path]) -> None:
+        """paths：一个或多个 entity_dict.csv（各启用域各一份，合并成同一张词典）。"""
         self.types: dict[str, list[str]] = {}
         self.labels: dict[str, str] = {}          # 可选 label 列：该名字的完整说明（如设备对象的标准写法），优先于类型标签
-        for r in csv.DictReader(open(path, encoding="utf-8-sig")):
-            n = (r.get("name") or "").strip()
-            ts = [t for t in (r.get("types") or "").split("|") if t in _ENT_LABEL]
-            if len(n) >= 2 and ts:
-                self.types[n] = ts
-                if (r.get("label") or "").strip():
-                    self.labels[n] = r["label"].strip()
+        paths = paths if isinstance(paths, (list, tuple)) else [paths]
+        for p in paths:
+            for r in csv.DictReader(open(p, encoding="utf-8-sig")):
+                n = (r.get("name") or "").strip()
+                ts = [t for t in (r.get("types") or "").split("|") if t in _ENT_LABEL]
+                if len(n) >= 2 and ts:
+                    # 跨域合并不覆盖已有多类型（首个域写进去的类型保留，后续只补新类型）
+                    merged = self.types.setdefault(n, [])
+                    merged.extend(t for t in ts if t not in merged)
+                    if (r.get("label") or "").strip():
+                        self.labels.setdefault(n, r["label"].strip())
         self.by_first: dict[str, list[str]] = collections.defaultdict(list)
         for n in sorted(self.types, key=len, reverse=True):
             self.by_first[n[0]].append(n)
@@ -302,20 +308,21 @@ _ENT_KEY = ""
 
 
 def _entity() -> tuple[_EntityDict | None, _MaskedIndex | None]:
-    """实体词典与占位符索引（随基础库/词典路径变化重建）；未配置或失败返回 (None, None)。"""
+    """实体词典与占位符索引（各启用域的 entity_dict.csv 合并）；关闭或无库或失败返回 (None, None)。"""
     global _ENT, _MIDX_ENT, _ENT_KEY
-    lib = (get_settings().fewshot_entity_dict or "").strip()
-    idx = _index()
-    if not lib or idx is None:
+    if not get_settings().fewshot_entity_dict_enabled:
         return None, None
-    path = Path(lib) if Path(lib).is_absolute() else _BASE / lib
-    key = f"{path}|{_IDX_PATH}"
+    paths = domains.enabled_paths("entity_dict.csv")
+    idx = _index()
+    if not paths or idx is None:
+        return None, None
+    key = f"{','.join(str(p) for p in paths)}|{_IDX_PATH}"
     with _LOCK:
         if _ENT is None or _ENT_KEY != key:
             try:
-                ent = _EntityDict(path)
+                ent = _EntityDict(paths)
                 _MIDX_ENT, _ENT, _ENT_KEY = _MaskedIndex(idx, ent), ent, key
-                logger.info("实体词典载入：%s（%d 个名字）", path, len(ent.types))
+                logger.info("实体词典载入：%s（%d 个名字）", key, len(ent.types))
             except (OSError, csv.Error) as exc:
                 logger.warning("实体词典载入失败（降级为不做实体链接）：%s", exc)
                 return None, None
@@ -337,7 +344,15 @@ def entity_block(query: str) -> str:
             + "\n".join(lines))
 
 
+# ---------------------------------------------------------------------------
+# 检索入口：BM25（原句 + 实体占位符两路交替合并）
+# ---------------------------------------------------------------------------
 def _search_merged(idx: _Index, q: str, k: int, min_score: float, exclude_self: bool) -> list[int]:
+    """检索入口。稠密/混合/pattern 路由已移除，只剩 BM25 两路合并。"""
+    return _search_merged_bm25(idx, q, k, min_score, exclude_self)
+
+
+def _search_merged_bm25(idx: _Index, q: str, k: int, min_score: float, exclude_self: bool) -> list[int]:
     """原句检索 + 占位符检索（有实体命中时）交替合并、去重，取前 k。"""
     hits = idx.search(q, k, min_score, exclude_self)
     ent, midx = _entity()
@@ -416,28 +431,119 @@ def _rebase_dates(text: str, now: datetime.date | None) -> str:
     return text
 
 
+# ---------------------------------------------------------------------------
+# 示例槽值占位（HC_FEWSHOT_MASK_SLOTS=1）：示例里的开放槽值（歌名/片名/人名/球队…）在 query 与计划里
+# 同步换成 {歌名} 这类占位符，示例只教「句式 → 工具 + 参数结构」，取值只能来自本轮用户原话，
+# 避免模型照抄相近示例的具体名字（如「QQ音乐来一首歌曲天际」抄成示例里的「折子戏」）。
+# 闭集槽值（分类/标签/年级/语言/是否免费等）保留原值：它们本身就是要学的归一化写法。
+# 只替换在示例 query 里原样出现的值（否则占位符在 query 侧无对应，反而丢信息）。
+# ---------------------------------------------------------------------------
+_SLOT_KEY = {"song": "歌名", "singer": "歌手", "album": "专辑", "lyricist": "作词", "composer": "作曲",
+             "keywords": "歌名", "ip": "IP名", "lyrics": "歌词", "person_name": "人名", "sport_team": "球队"}
+_SLOT_FIELD = {"title": "片名", "role": "角色", "actor": "演员", "director": "导演", "dubbing": "配音演员",
+               "entertainer": "艺人", "hostess": "主持人", "writer": "编剧", "company": "出品方",
+               "sport_team": "球队", "sport_team_home": "球队", "sport_team_guest": "球队", "sport_star": "球星",
+               # 奖项：示例里的具体奖名会被照抄（「国剧盛典获奖电视剧」抄成示例的「金鹰奖」），按开放槽处理
+               "prize": "奖项"}
+_PH_RE = re.compile(r"\{(?:" + "|".join(sorted(set(_SLOT_KEY.values()) | set(_SLOT_FIELD.values()))) + r")\d*\}")
+_MASK_NOTE = ("【示例占位符说明】上面示例里的 {歌名}{片名}{歌手}{球队}{奖项} 等是占位符，代表任意一个具体名字；"
+              "输出时必须换成本轮用户原话里的名字，不要输出占位符本身，也不要沿用其他示例里的名字。")
+
+
+def _slot_values(plan: Any) -> list[tuple[str, str]]:
+    """计划 JSON 里的开放槽值 [(值, 类型)]。"""
+    out: list[tuple[str, str]] = []
+
+    def leaf(label: str, v: Any) -> None:
+        for x in (v if isinstance(v, list) else [v]):
+            if isinstance(x, str) and len(x.strip()) >= 2:
+                out.append((x.strip(), label))
+
+    def walk(o: Any, key: str = "") -> None:
+        if isinstance(o, dict):
+            f = o.get("field")
+            if isinstance(f, str) and f in _SLOT_FIELD:
+                leaf(_SLOT_FIELD[f], o.get("value"))
+                leaf(_SLOT_FIELD[f], o.get("values"))
+            for k, v in o.items():
+                if k in _SLOT_KEY and key == "params":
+                    leaf(_SLOT_KEY[k], v)
+                else:
+                    walk(v, k)
+        elif isinstance(o, list):
+            for x in o:
+                walk(x, key)
+
+    walk(plan)
+    return out
+
+
+def _mask_slots(text: str) -> str:
+    """「用户：q\\n计划 JSON」→ 开放槽值同步换成占位符；解析失败或无可替换值时原样返回。"""
+    head, sep, plan_s = text.partition("\n")
+    if not sep or not head.startswith("用户："):
+        return text
+    q = head[3:]
+    try:
+        plan = json.loads(plan_s)
+    except json.JSONDecodeError:
+        return text
+    labels: dict[str, str] = {}
+    for v, lb in _slot_values(plan):
+        if v in q and v not in labels:
+            labels[v] = lb
+    if not labels:
+        return text
+    # 同类型多个不同值 → {歌名1}{歌名2}；单个 → {歌名}
+    by_lb: dict[str, list[str]] = collections.defaultdict(list)
+    for v, lb in labels.items():
+        by_lb[lb].append(v)
+    ph = {v: (f"{{{lb}}}" if len(vs) == 1 else f"{{{lb}{i + 1}}}")
+          for lb, vs in by_lb.items() for i, v in enumerate(vs)}
+    pat = re.compile("|".join(re.escape(v) for v in sorted(ph, key=len, reverse=True)))
+    return pat.sub(lambda m: ph[m.group(0)], text)
+
+
+def _dedup(texts) -> list[str]:
+    """去掉渲染后完全相同的示例（占位后不同名字的同句式示例会重合）。"""
+    return list(dict.fromkeys(texts))
+
+
 def _render(text: str) -> str:
-    return _rebase_dates(text, _NOW.get())
+    text = _rebase_dates(text, _NOW.get())
+    return _mask_slots(text) if get_settings().fewshot_mask_slots else text
 
 
-def _lib_path() -> Path:
-    p = Path(get_settings().fewshot_lib)
-    return p if p.is_absolute() else _BASE / p
+def _lib_paths() -> list[Path]:
+    """各启用域的 domains/<域>/fewshot.csv，合并成同一个检索索引（按 enabled_domains 顺序）。"""
+    return domains.enabled_paths("fewshot.csv")
+
+
+def _lib_path() -> Path | None:
+    """首个启用的 few-shot 库（无启用域时 None）。"""
+    paths = _lib_paths()
+    return paths[0] if paths else None
 
 
 def _index() -> _Index | None:
     global _IDX, _IDX_PATH
-    path = _lib_path()
+    paths = _lib_paths()
+    if not paths:
+        return None
+    key = ",".join(str(p) for p in paths)
     with _LOCK:
-        if _IDX is None or _IDX_PATH != str(path):
+        if _IDX is None or _IDX_PATH != key:
             try:
-                _IDX = _Index(path)
-                _IDX_PATH = str(path)
-                logger.info("few-shot 库载入：%s（%d 条）", path, len(_IDX.docs))
+                _IDX = _Index(paths)
+                _IDX_PATH = key
+                logger.info("few-shot 库载入：%s（%d 条）", key, len(_IDX.docs))
             except (OSError, csv.Error) as exc:
                 logger.warning("few-shot 库载入失败（降级为无示例）：%s", exc)
                 return None
     return _IDX
+
+
+_EX_HEAD = "【相似请求的标注示例（按关键词检索，供参考工具选择与参数写法；以本轮请求为准，不要照抄取值）】\n"
 
 
 def examples_block(query: str) -> str:
@@ -448,8 +554,7 @@ def examples_block(query: str) -> str:
     hits = _search_merged(idx, query, s.fewshot_topk, s.fewshot_min_score, s.fewshot_exclude_self)
     if not hits:
         return ""
-    return ("【相似请求的标注示例（按关键词检索，供参考工具选择与参数写法；以本轮请求为准，不要照抄取值）】\n"
-            + "\n\n".join(_render(idx.docs[i]["text"]) for i in hits))
+    return _EX_HEAD + "\n\n".join(_dedup(_render(idx.docs[i]["text"]) for i in hits))
 
 
 # ---------------------------------------------------------------------------
@@ -465,6 +570,22 @@ _MRULE = """【多意图拆单提示】本句含多个独立动作：每个动�
 条目顺序即执行顺序，与用户说出的顺序一致；「然后/接着/随后/之后/再」等只表示先后执行，不是指代依赖，不要写成依赖条目。
 设备操作（音量、亮度、全屏、关机、换一个/下一首、定时等）单独成条，不要并进内容检索条目。"""
 
+# HC_MULTI_GUIDE=1：多意图通用口径（与具体说法无关；只在多意图示例块注入时追加）
+_MGUIDE = """【多意图通用口径（与上文示例或提示冲突时，以本段为准）】
+- 内容步落域：儿歌/童谣/儿童歌曲（含卡通角色的歌，如"XX音乐""XX的歌"）、评书、相声、故事 → audio:audio_search {"action":"play"}，
+  不要走 children:educ_search_all，也不要走 vod/fan；有具体歌名或歌手的普通歌曲 → music:music_song_search；
+  只说"音乐/歌/歌曲/轻音乐"无具体名 → music:music_song_recommend {}。"听/播放/唱一首 + 歌名"是点歌（music_song_search），
+  只有明确说 K歌/伴奏/我要唱 才用 music_ksong_search。曲风/榜单词（流行、热歌、抖音热歌）填进 music_song_search 的 tag/toplist。
+- 歌名/歌手抽取：去掉"歌曲/音乐/的歌"等类别后缀，只填原话里出现的名字，不要补充用户没说的歌手。
+- 打开某音乐应用（酷狗/QQ音乐）+ 具体歌名 → 只按歌名走 music_song_search；"打开QQ音乐"后接"随机播放/循环播放"仍要拆出 playback_control。
+- 历史：说"历史记录/播放记录"且与音乐、听歌语境相关或未指明类别时 → music:music_song_history。
+- 设备参数：音量"调到/设置到 N"→operation=设置；"加到/升到/大到 N"→提高；"降到/关到/小到 N"→降低；只说"调一下音量"→提高。
+  定时熄屏/定时关机 → device:timer_control（不是 screensaver_control）；重启 → power_control {"operation":"关闭","object":"重启"}。
+- 步骤：用户改口（换成/改成）只保留最后一个内容；"返回主页/回到首页"这类导航与点播同时出现时不单独成步；
+  "打开音乐历史"后又点播具体歌曲时，只保留点播步；条目顺序与用户说出的顺序一致。
+- 输出前自检：①每个内容步是否按上面的落域口径选了工具（儿歌类=audio_search，不是 educ_search_all）；
+  ②"定时"类是否用 timer_control；③音量动词与 operation 是否对应。上文示例与本段冲突时按本段。"""
+
 
 def split_clauses(q: str) -> list[str]:
     """按连接词切子句；无连接词时仅在「≥2 段都含动作/设备词」时按标点切。返回长度 ≥2 的子句列表。"""
@@ -479,38 +600,26 @@ def split_clauses(q: str) -> list[str]:
     return [q] if q else []
 
 
-def virtualize_plan(plan: str) -> str | None:
-    """多步计划 JSON 里的设备步参数改成虚拟写法；任一设备步无法表示或 JSON 非法返回 None。"""
-    try:
-        steps = json.loads(plan)
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(steps, list):
-        return None
-    for s in steps:
-        vt = str(s.get("vt") or "")
-        if vt.startswith("device:") and isinstance(s.get("params"), dict):
-            p = device_schema.virtualize_params(vt.partition(":")[2], s["params"])
-            if p is None:
-                return None
-            s["params"] = p
-    return json.dumps(steps, ensure_ascii=False, separators=(",", ":"))
-
-
 class _MultiIndex(_Index):
-    """多意图库：CSV 列 query, plan（多步计划 JSON），渲染为「用户：… / 计划」示例。"""
+    """多意图库：CSV 列 query, plan, domains（多步计划 JSON + 该示例涉及的域）。
 
-    def __init__(self, path: Path) -> None:  # noqa: D401  (复用 _Index 的检索，只换载入)
+    domains 形如 "device|music"。加载时只收「示例涉及的域全在当前 HC_DOMAINS 内」的行 ——
+    域集合没配到 device 时，device 类示例对模型无意义，反而干扰。
+    """
+
+    def __init__(self, path: Path, enabled: tuple[str, ...] | None = None) -> None:  # noqa: D401
         import jieba
         jieba.setLogLevel(60)
         self.docs = []
-        virtual = get_settings().device_virtual
+        allow = set(enabled or domains.enabled_domains())
         for r in csv.DictReader(open(path, encoding="utf-8-sig")):
             q, plan = (r.get("query") or "").strip(), (r.get("plan") or "").strip()
-            if q and plan and virtual:
-                plan = virtualize_plan(plan)      # 含无法表示的设备步 → None，整条跳过
-            if q and plan:
-                self.docs.append({"q": q, "qn": _nq(q), "text": f"用户：{q}\n{plan}"})
+            if not (q and plan):
+                continue
+            need = {d for d in (r.get("domains") or "").split("|") if d}
+            if need and not need <= allow:      # 覆盖不全 → 跳过
+                continue
+            self.docs.append({"q": q, "qn": _nq(q), "text": f"用户：{q}\n{plan}"})
         self.tf = [collections.Counter(_tok(d["q"])) for d in self.docs]
         self.len = [sum(t.values()) for t in self.tf]
         self.avg = sum(self.len) / max(1, len(self.len))
@@ -534,12 +643,14 @@ def _multi_index() -> _MultiIndex | None:
     if not lib:
         return None
     path = Path(lib) if Path(lib).is_absolute() else _BASE / lib
+    # 缓存键带上启用域集合：改 HC_DOMAINS 后示例过滤结果会变，不能复用旧索引
+    key = f"{path}|{','.join(domains.enabled_domains())}"
     with _LOCK:
-        if _MIDX is None or _MIDX_PATH != str(path):
+        if _MIDX is None or _MIDX_PATH != key:
             try:
                 _MIDX = _MultiIndex(path)
-                _MIDX_PATH = str(path)
-                logger.info("多意图 few-shot 库载入：%s（%d 条）", path, len(_MIDX.docs))
+                _MIDX_PATH = key
+                logger.info("多意图 few-shot 库载入：%s（%d 条，域覆盖过滤后）", path, len(_MIDX.docs))
             except (OSError, csv.Error) as exc:
                 logger.warning("多意图 few-shot 库载入失败（降级为单意图口径）：%s", exc)
                 return None
@@ -573,7 +684,7 @@ def multi_context_block(query: str) -> str:
     hits = midx.search(query, s.fewshot_multi_topk, s.fewshot_min_score, s.fewshot_exclude_self)
     if hits:
         parts.append("【相似多意图请求的标注示例（按关键词检索；参考拆分方式、顺序、工具与参数写法，以本轮请求为准）】\n"
-                     + "\n\n".join(_render(midx.docs[i]["text"]) for i in hits))
+                     + "\n\n".join(_dedup(_render(midx.docs[i]["text"]) for i in hits)))
     idx = _index()
     if idx is not None:
         seen, ex = set(), []
@@ -582,13 +693,16 @@ def multi_context_block(query: str) -> str:
                 if i not in seen:
                     seen.add(i)
                     ex.append(_render(idx.docs[i]["text"]))
+        ex = _dedup(ex)
         if ex:
             parts.append("【各子句相似请求的单意图标注示例（供参考每个子句的工具与参数写法）】\n" + "\n\n".join(ex))
+    if s.multi_guide:                                   # 放最末：与上文示例/提示冲突时以此为准
+        parts.append(_MGUIDE)
     return "\n" + "\n".join(parts)
 
 
 def warmup() -> None:
-    """开启时在启动期预建索引，避免首个请求等待（约数秒）。"""
+    """开启时在启动期预建索引（BM25 + 多意图 + 实体词典 + 规则库），避免首个请求等待。"""
     if get_settings().fewshot_enabled:
         _index()
         _multi_index()
@@ -605,10 +719,17 @@ def context_block(query: str) -> str:
         if multi:
             return multi
         parts = [b for b in (rules_block(query), entity_block(query), examples_block(query)) if b]
+        if parts and get_settings().multi_guide and len(_ACT.findall(query)) >= 2:   # 未切出子句但含多个动作词
+            parts.append(_MGUIDE)
     except Exception as exc:  # noqa: BLE001
         logger.warning("few-shot context 生成失败（降级）：%s", exc)
         return ""
     return ("\n" + "\n".join(parts)) if parts else ""
+
+
+def _with_mask_note(block: str) -> str:
+    """示例里出现了占位符 → 末尾追加占位符说明。"""
+    return block + "\n" + _MASK_NOTE if block and _PH_RE.search(block) else block
 
 
 def system_prompt(base_prompt: str, query: str, now: datetime.datetime | None = None) -> str:
@@ -618,6 +739,6 @@ def system_prompt(base_prompt: str, query: str, now: datetime.datetime | None = 
         return base_prompt
     tok = _NOW.set(now.date() if now else None)
     try:
-        return fix_static(base_prompt) + context_block(query)
+        return fix_static(base_prompt) + _with_mask_note(context_block(query))
     finally:
         _NOW.reset(tok)

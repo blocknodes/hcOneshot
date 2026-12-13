@@ -46,12 +46,13 @@ hcTools 56 个工具的完整 schema 共 **126k 字符 ≈ 36k token**，直接�
 cd hcOneshot
 pip install -r requirements.txt
 
-# 工具目录：离线编译一次（构建期读 hcSlime/hcTools 的 schema.json）
-# 运行期只读产物 catalog.full.json —— 不依赖任何其他项目（不起 hcTools、不拉端点）
-python3 tools/build_catalog.py
-
 # 起服务（默认 8088）
 bash run.sh
+
+# 只加载影视域（domains/vod/ 下的 schema + few-shot + 实体 + 规则）
+HC_DOMAINS=vod bash run.sh
+# 只加载有声 + 少儿
+HC_DOMAINS=audio,children bash run.sh
 
 curl -s -X POST http://127.0.0.1:8088/slowAgent/poc_1 \
   -H 'Content-Type: application/json' \
@@ -83,7 +84,7 @@ runtime 回传 `toolHistory` 后，同一 `deviceId` 触发续跑（一次 LLM �
 |---|---|---|
 | POST | `/slowAgent/{poc_id}` | **唯一对外接口**，hcAgent 同款 POC 契约（可直接替换） |
 | GET | `/api/catalog?block=1` | 工具目录（block=1 附渲染块与 token 统计；调试/训练对齐用） |
-| GET | `/health` | 健康检查 + 目录工具数 |
+| GET | `/health` | 健康检查 + 目录工具数 + 启用域 |
 
 ## 配置（`HC_` 前缀，见 `.env.example`）
 
@@ -91,13 +92,11 @@ runtime 回传 `toolHistory` 后，同一 `deviceId` 触发续跑（一次 LLM �
 |---|---|---|
 | `HC_API_BASE` | `http://127.0.0.1:7000/v1` | LLM 网关（OpenAI 兼容） |
 | `HC_MODEL` | `baseline` | 模型名（切 LoRA 时设 `lora1` 等） |
-| `HC_CATALOG_FILE` | `catalog.full.json` | 工具目录产物路径（**唯一来源**，无 api/file 开关） |
+| `HC_DOMAINS` | 空（全部域） | 只加载这些域，逗号分隔：`vod` / `children` / `education` / `music` / `audio` / `sports` / `device` |
+| `HC_DOMAINS_DIR` | `domains` | 域数据根目录（每域一份 catalog.json / fewshot.csv / entity.csv / entity_dict.csv / rules.csv） |
 | `HC_MAX_QUERY_LEN` | `2000` | query 长度上限（超限回结构化 error） |
 | `HC_MAX_PLAN_STEPS` | `6` | 单计划最多条数（`next_batch` 截断） |
 | `HC_PLAN_TRACE_TTL` | `300` | 串行状态（按 `deviceId` 存 plan）存活秒数 |
-| `HC_SLOT_RETRIEVE_URL` | `http://aibi-model.hisense.com:8091/retrieve` | 槽值检索接口；置空即关闭 |
-| `HC_SLOT_RETRIEVE_TIMEOUT` | `1.5` | 槽值检索超时秒数（超时/失败降级为无补充块） |
-| `HC_SLOT_MAX_HITS` | `30` | 补充块最多收录的命中条数 |
 | `HC_PORT` | `8088` | 服务端口 |
 
 ## 结构
@@ -108,15 +107,28 @@ hcOneshot/
     config.py     环境变量配置（含续跑 TTL / max_plan_steps）
     models.py     SlowRequest/SlowData（hcAgent 契约）+ OneIntent/OneResponse（一把出原生）
     llm.py        OpenAI 兼容异步客户端（+ _extract_message 形状校验）
-    catalog.py    ★ 目录加载（只读 catalog.full.json → 精简参数块，运行期零外部依赖）
+    catalog.py    ★ 按域加载 domains/<域>/catalog.json → 精简参数块（运行期零外部依赖）
+    domains.py    域注册表：HC_DOMAINS 解析、域数据目录定位、缺失自检
     prompts.py    首轮 prompt（T0 同源 + 目录 + 锚例）+ T1 续跑 prompt（改写+填参合一）
     parser.py     解析 [{q,d,tool,params}]，容错 + 逐字段降级
     fanparams.py  ★ fan_knowledge_agent 参数契约（逐字节移植自 hcTools）
     engine.py     ★ 编排：首轮计划 / 续跑状态机 / step 组装 / turnSlow 路由
     main.py       FastAPI —— POST /slowAgent/{poc_id}
-  tools/build_catalog.py   离线编译目录（构建期读 hcTools schema.json；非运行时依赖）
-  tests/test_parser.py     解析/目录/引擎单测（130 例，无网络）
+  domains/                 ★ 按域组织的数据（HC_DOMAINS 决定加载哪几份）
+    vod/                   每个域一份：
+      catalog.json           该域工具的 schema
+      fewshot.csv            few-shot 示例
+      entity.csv             实体库（实体参考块）
+      entity_dict.csv        实体词典（名字占位符检索）
+      rules.csv              规则库（口径提示）
+    children/ education/ music/ audio/ sports/ device/   同上
+    shared/multi.csv       跨域多意图库（只加载「涉及的域全在 HC_DOMAINS 内」的示例）
+  tests/test_parser.py     解析/目录/域/引擎单测（无网络）
 ```
+
+**retext 口径**：单意图（首轮、本批只有一条）→ 用**用户原句**；多意图 → 用**各自的子句**；
+续跑（带 toolHistory）→ 用消解指代后的自包含 query。这样下游检索服务在单意图场景吃到的
+就是用户原话，多意图才按步拆开。
 
 **引擎一 tick 恰一次 LLM**（对齐 hcAgent 的「编排层零语言规则」）：
 首轮由 `parse_plan` 复用 `parser.parse_oneshot` 的全部容错；续跑 `next_batch` 由 dep 序号
@@ -125,23 +137,18 @@ turnSlow 路由 + fan 契约规范化 + step 拼装（与 hcAgent `_build_steps`
 
 ## 零运行时依赖（自包含）
 
-hcOneshot **运行期不依赖任何其他项目**：工具目录只读本地产物 `catalog.full.json`
-（`HC_CATALOG_FILE`，默认仓根），不起 hcTools、不拉任何端点。产物由
-`tools/build_catalog.py` 在**构建期**编译 —— 该脚本直读 hcSlime/hcTools 的
-`domains/*/schema.json`（含完整 `parameters` 与原始 `description`；各域 `__init__.py`
-会裁剪 `Tool.parameters`，故直读 schema.json），schema 变更时重跑一次即可。
+运行期只读本地文件：工具 schema 来自 `domains/<域>/catalog.json`，few-shot / 实体 / 规则来自
+`domains/<域>/*.csv`，不起 hcTools、不拉任何端点。
 
-`description` 在构建期**不截断**：目录块裁剪口径唯一收归 `app/catalog.py` 的 `_brief_of`，
-产物与渲染逐字节可复现（8912 字符 / 56 工具）。单测有「目录加载不触网」不变量钉住此约束。
+`HC_DOMAINS` 决定加载哪几个域；**未启用的域，其 schema、示例、实体、规则一律不载入**，
+也不会出现在 prompt 里。域集合还会约束两处运行时行为：
 
-**例外：槽值检索**（`app/slots.py`，可关）。首轮计划前按本轮 query 调
-`POST HC_SLOT_RETRIEVE_URL {"query":...}`，把命中渲染成「槽位检索参考」块，**追加在首轮
-system prompt 最末尾**（锚例之后）。前面的 prompt+目录+锚例对所有请求逐字节相同，KV cache
-前缀可复用，只有末尾这段随 query 变。块按域固定顺序、去重，确定性渲染；检索服务的
-`educ`→`children`、`edu`→`education`。超时/失败降级为无块，不影响主干；不是 LLM 调用，
-不改变「单轮 1 次 LLM」。只接入首轮（`_plan` / `run_oneshot`），续跑 T1 与 MT 改写未接入。
-实测「早教学数字123国语」：无检索时出 `title=数字123`、`language=国语`；有检索时出
-`children_third_genre=数字`、`language=普通话`。
+- **多意图 few-shot**（`domains/shared/multi.csv`）：只收「示例涉及的域全在 `HC_DOMAINS` 内」的行；
+  例如只开 `vod` 时，device/music 组合的多意图示例一条都不会注入。
+- **失败兜底**（`app/engine.py::_turnslow_route`）：同域模糊兜底只在目标域已启用时才走，
+  否则直接收口 `fan_knowledge_agent`，避免发一个目录里不存在的工具。
+
+数据文件的加载是**懒加载 + 缓存**（按文件路径为键）：改 `HC_DOMAINS` 后重启即生效。
 
 ## 已验证
 
@@ -173,7 +180,7 @@ system prompt 最末尾**（锚例之后）。前面的 prompt+目录+锚例对�
   同构子键内层形状、网关响应形状（空 `choices`/缺 `message` → ValueError 而非 IndexError）、
   描述不以「。」结尾拼出「。。」、目录坏行（缺 `domain`）被丢弃而非渲染期 KeyError、
   `properties` 畸形不炸、纯闲聊空计划 error 为空而条目全无效仍报错、
-  非法域/工具降级、目录块无逐次抖动、`catalog.full.json` 与构建脚本同步、
+  非法域/工具降级、目录块无逐次抖动、各域 catalog.json 与工具数一致、
   空 query 两形态同语义；**引擎侧**：计划 dep 解析、批次派发（无依赖/依赖）、
   step 拼装、fan 契约规范化（三种 messages 形态等价）、turnSlow 路由三态、
   工具体结果提候选带排位；**移植项**：shortMemory 序号取候选 id、

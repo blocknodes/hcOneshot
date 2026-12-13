@@ -26,7 +26,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from . import catalog
+from . import catalog, domains
 from .engine import build_response
 from .models import SlowRequest
 
@@ -39,6 +39,10 @@ logger = logging.getLogger("hcOneshot")
 async def lifespan(app: FastAPI):
     import asyncio
     from . import fewshot
+    _sum = domains.summary()
+    logger.info("启用域：%s（工具 %d 个）", ",".join(_sum["domains"]), len(catalog.tools()))
+    if _sum["missing"]:
+        logger.warning("以下域的数据文件缺失（对应块降级为空）：%s", _sum["missing"])
     await asyncio.to_thread(fewshot.warmup)     # 开启 few-shot 时预建 BM25 索引（关闭时无操作）
     yield
     from . import llm
@@ -77,7 +81,8 @@ def index() -> dict:
 
 @app.get("/health")
 def health() -> dict:
-    return {"ok": True, "status": "healthy", "catalog_tools": len(catalog.tools())}
+    return {"ok": True, "status": "healthy", "catalog_tools": len(catalog.tools()),
+            "domains": list(domains.enabled_domains())}
 
 
 @app.get("/api/catalog")

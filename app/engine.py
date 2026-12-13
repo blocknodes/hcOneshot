@@ -29,7 +29,7 @@ import time
 import uuid
 from typing import Any
 
-from . import catalog, device_schema, entity, fanparams, fewshot, llm, slots
+from . import catalog, domains, entity, fanparams, fewshot, llm
 from .config import get_settings
 from .models import OneIntent
 from .parser import parse_json_loose, parse_oneshot
@@ -42,16 +42,37 @@ _DOMAINS = {"vod", "children", "education", "music", "audio", "sports", "device"
 
 _TURNSLOW_QA_TOOL = "fan_knowledge_agent"
 _TURNSLOW_NO_REASON = "NO_DATA"
-# reason -> (按域分流的同域模糊兜底)。其余/未知 → fan_knowledge_agent（链路终点）。
+# 接口拒收（code 非 0/200，如 10003 参数不合法）：与 turnSlow 走【同一条】兜底链，
+# 只是归到独立 reason 键。不这么做的话模型每轮仍选原工具、原样重发同样的错参，
+# 同 turn 内反复重试直到 runtime tick 上限（端上一直「正在思考」）。vod/children/education 一样。
+_TURNSLOW_REJECT = "REJECTED"
+# 200（已成功执行过）：同 turn 内不该再调同一个检索工具，再调就是想兜底。
+# 有没有查到候选都一样算 —— 200 就代表这一发已经走过了，重发只会耗 tick、端上一直「正在思考」。
+_TURNSLOW_ALREADY = "ALREADY_200"
+# 认 200 的检索工具范围。按域收敛到检索类：history（本来就可能没记录）、
+# person/personalized/设备控制不在此列 —— 设备控制的 200 是「已经执行成功」，
+# 拿去兜底会重复执行、多答一句。
+_ALREADY_FALLBACK_TOOLS = frozenset({
+    "vod_search_all", "vod_fuzzy_search", "vod_relate_search",
+    "educ_search_all", "educ_fuzzy_search", "educ_relate_search",
+    "edu_search", "edu_fuzzy_search",
+})
+# 注意：education 域的检索工具叫 edu_search / edu_fuzzy_search，children 域是 educ_*，
+# 两边都在上表里；域到兜底工具的映射见 _TURNSLOW_FUZZY_BY_DOMAIN。
+# 同域模糊兜底表（三种 reason 共用）。
 # 注意域命名：children 域的工具前缀是 educ_*、education 域是 edu_*，两者是【不同域】。
 # 少儿检索（educ_search_all）属 children，故 children 也须有退路，否则它 turnSlow 后
 # 会穿到 fan 终点（本该换同域模糊检索 educ_fuzzy_search）。
+_TURNSLOW_FUZZY_BY_DOMAIN = {
+    "vod": "vod_fuzzy_search",
+    "children": "educ_fuzzy_search",
+    "education": "edu_fuzzy_search",
+}
+# reason -> (按域分流的同域模糊兜底)。其余/未知 → fan_knowledge_agent（链路终点）。
 _TURNSLOW_FUZZY = {
-    "NO_SLOT_MAPPING_VALUE": {
-        "vod": "vod_fuzzy_search",
-        "children": "educ_fuzzy_search",
-        "education": "edu_fuzzy_search",
-    },
+    "NO_SLOT_MAPPING_VALUE": _TURNSLOW_FUZZY_BY_DOMAIN,
+    _TURNSLOW_REJECT: _TURNSLOW_FUZZY_BY_DOMAIN,
+    _TURNSLOW_ALREADY: _TURNSLOW_FUZZY_BY_DOMAIN,
 }
 
 
@@ -551,7 +572,15 @@ def _tool_result_text(history: list[dict[str, Any]] | None) -> str:
 # turnSlow 兜底路由（协议派生，非语言规则：查表，无词表无 LLM）
 # ---------------------------------------------------------------------------
 def _turnslow_steps(history: list[dict[str, Any]] | None) -> dict[str, str]:
-    """从 toolHistory 提取「返回过 turnSlow 的工具」→ reason（同工具保留首次）。"""
+    """从 toolHistory 提取「需要兜底的失败工具」→ reason（同工具保留首次）。
+
+    三类失败同口径并入本表，供 _steps_from_batch 走同一条兜底链：
+    - turnSlow 兜底：{"code":"200","data":{"turnSlow":true,"reason":...}}；
+    - 接口拒收：code 非 0/200（如 10003 参数不合法）→ reason=_TURNSLOW_REJECT；
+    - 检索工具已 200：_ALREADY_FALLBACK_TOOLS 里的工具成功跑过 → reason=_TURNSLOW_ALREADY，
+      有没有候选都一样（200 说明这一发已经走完了，同 turn 内再调它就是要兜底）。
+    三类都不入表的话，模型每轮仍选原工具再打一遍，同 turn 内反复重试到 tick 上限。
+    """
     out: dict[str, str] = {}
     for item in history or []:
         if not isinstance(item, dict):
@@ -559,21 +588,32 @@ def _turnslow_steps(history: list[dict[str, Any]] | None) -> dict[str, str]:
         raw = _load_maybe_str(item.get("result"))
         if not isinstance(raw, dict):
             continue
-        data = raw.get("data")
-        if not isinstance(data, dict) or data.get("turnSlow") is not True:
-            continue
         tool = item.get("toolName") or item.get("tool") or ""
         if not isinstance(tool, str) or not tool or tool in out:
             continue
-        reason = data.get("reason")
-        out[tool] = reason if isinstance(reason, str) and reason else _TURNSLOW_NO_REASON
+        data = raw.get("data")
+        code = str(raw.get("code") if raw.get("code") is not None else "").strip()
+        if code and code not in ("0", "200"):
+            out[tool] = _TURNSLOW_REJECT
+            continue
+        if isinstance(data, dict) and data.get("turnSlow") is True:
+            reason = data.get("reason")
+            out[tool] = reason if isinstance(reason, str) and reason else _TURNSLOW_NO_REASON
+            continue
+        # 检索工具已 200：本 turn 内不再重发它，一律按兜底走。
+        # 认「明确返回过 0/200」；result 里没有 code 的不当成功（无从判断，别凭空兜底）。
+        if code in ("0", "200") and tool in _ALREADY_FALLBACK_TOOLS:
+            out[tool] = _TURNSLOW_ALREADY
     return out
 
 
 def _turnslow_route(tool: str, reason: str, domain: str) -> str:
-    """按文档表给出兜底工具名；无同域模糊兜底时收口 fan_knowledge_agent。"""
+    """按文档表给出兜底工具名；无同域模糊兜底时收口 fan_knowledge_agent。
+
+    域集合里没开这个域时，同域模糊兜底工具根本不在目录里，发出去只会再被拒一次 → 直接收口 qa。
+    """
     by_domain = _TURNSLOW_FUZZY.get(reason.upper())
-    if by_domain:
+    if by_domain and domains.is_enabled(domain):
         target = by_domain.get(domain)
         if target:
             return target
@@ -684,21 +724,18 @@ def _steps_from_batch(batch: list[Intent],
     turnslow_hits = _turnslow_steps(history)
     forced = False
     steps: list[dict[str, Any]] = []
+    # 单意图（首轮、本批只有一条）→ retext/兜底 query 用【用户原句】；
+    # 多意图 → 用各自子句，否则整句复合原话会灌进每一步。
+    # 注意：
+    #  · 按【意图条数】判，不再按 it.src == it.query 判 —— 后者只表示模型没改写，
+    #    会把「单意图但模型改写过」的情况误判成多意图，从而把改写句当 retext 发下去。
+    #  · 续跑（history 非空）不算首轮：那时的 it.query 是拿上一步结果消解指代后的自包含句，
+    #    正是要发给工具的 query，不能退回原句。
+    one_shot = len(batch) == 1 and not history
     for it in batch:
-        single = it.src and it.src == it.query
+        single = bool(it.src) and (one_shot or it.src == it.query)
         tool_name = it.tool or ""
         params: Any = dict(it.params) if isinstance(it.params, dict) else {}
-
-        # 设备虚拟 schema（HC_DEVICE_VIRTUAL）：LLM 只写 action/target/value/time，在此查表还原成真实
-        # operation/object。无法还原（缺 action 等）按「没选出工具」处理，走下面的知识问答兜底。
-        if (tool_name and get_settings().device_virtual
-                and (it.domain or catalog.domain_of_tool(tool_name)) == "device"):
-            try:
-                params = device_schema.compile_tolerant(tool_name, params)
-            except ValueError as exc:
-                logger.warning("设备虚拟参数无法还原，降级兜底：tool=%s params=%s err=%s",
-                               tool_name, params, exc)
-                tool_name, params = "", {}
 
         # 兜底：无工具（选工具失败 / 目录不可用）→ 泛知识问答。
         # 【不要】在此清空 it.domain —— 域是有效信号，下面 rebuild 用 QA_SCENE_BY_DOMAIN
@@ -758,7 +795,8 @@ def _steps_from_batch(batch: list[Intent],
         # 枚举/重复值归一（music version 大小写、tag→version、数组去重）；不改步骤结构。
         if tool_name and isinstance(params, dict):
             from . import multi_rules
-            params = multi_rules.normalize_params(tool_name, params)
+            params = multi_rules.normalize_params(
+                tool_name, params, (it.src if single else (it.query or it.src)) or query)
 
         # 串行预测第二步：把上一步结果写入 current_media（与 hcAgent 同口径）。
         if it.include_tool_result and it.tool_result:
@@ -823,11 +861,10 @@ class TraceStateMachine:
         if weak_hint:
             user += f"\n【判定提示】{weak_hint}"
         block = _catalog_block()
-        slot_block = await slots.slot_block_for(query)
         try:
             message = await llm.chat(
                 [{"role": "system",
-                  "content": fewshot.system_prompt(build_oneshot_prompt(block, slot_block), query,
+                  "content": fewshot.system_prompt(build_oneshot_prompt(block), query,
                                         _now_dt(_REQ_TS.get()))
                   + entity.context_block(query)},
                  {"role": "user", "content": user}])
@@ -1011,12 +1048,6 @@ async def build_response(req) -> dict[str, Any]:
     # 本请求的时间基准（data.timestamp）：供首轮/续跑 prompt 的「当前时间」行使用。
     _REQ_TS.set(getattr(req.data, "timestamp", None))
 
-    # badcase 精确覆盖层（debug 专用，默认关）：命中即直出给定响应，跳过 LLM 主干。
-    from . import badcase
-    hit = badcase.try_hit(query, trace_id, device_id)
-    if hit is not None:
-        return hit
-
     history = req.data.toolHistory or []
     short_memory = (req.data.memory.shortMemory if req.data.memory else None) or []
 
@@ -1087,7 +1118,7 @@ async def run_oneshot(query: str, metadata: dict[str, Any] | None = None):
     from .models import OneResponse
     started = time.perf_counter()
     system = fewshot.system_prompt(
-        build_oneshot_prompt(_catalog_block(), await slots.slot_block_for(query)), query, _now_dt()) \
+        build_oneshot_prompt(_catalog_block()), query, _now_dt()) \
         + entity.context_block(query)
     messages = [
         {"role": "system", "content": system},

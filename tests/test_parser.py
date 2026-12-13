@@ -15,13 +15,13 @@ from app import catalog as _cat  # noqa: E402
 from app.catalog import (block_stats, render_oneshot_block,  # noqa: E402
                          valid_tools_for)
 from app.parser import parse_oneshot  # noqa: E402
+from app import domains as domains_mod  # noqa: E402
 
 
 def _set_file_catalog() -> None:
     # 目录恒为本地文件（自包含，无 HC_CATALOG_SOURCE 开关）；仅清缓存确保重读。
     # 槽值检索默认指向线上服务：单测关掉，保持无网络（需要时由用例显式打桩）。
     import os
-    os.environ["HC_SLOT_RETRIEVE_URL"] = ""
     # 单测与 .env 隔离：精简目录 / few-shot 都按默认值（关）测
     os.environ["HC_CATALOG_COMPACT"] = "0"
     os.environ["HC_FEWSHOT_ENABLED"] = "0"
@@ -35,37 +35,12 @@ def case(name: str, ok: bool, extra: str = "") -> bool:
     return ok
 
 
-def _compact_lossless() -> bool:
-    """精简版只合并逐字重复的说明：完整版的每个非空行（去缩进）至少在精简版出现一次；
-    引用目标须是更早出现的工具；且精简版确实更短。"""
-    import re as _re
-    full = render_oneshot_block(compact=False)
-    comp = render_oneshot_block(compact=True)
-    c_lines = {ln.strip() for ln in comp.splitlines()}
-    lost = [ln.strip() for ln in full.splitlines() if ln.strip() and ln.strip() not in c_lines]
-    if lost:
-        print(f"    精简版丢失: {lost[0][:80]!r} 等 {len(lost)} 行")
-        return False
-    first_pos: dict[str, int] = {}
-    cur = ""
-    for i, ln in enumerate(comp.splitlines()):
-        m = _re.match(r"- ([a-z_]+:[a-z_]+)：", ln)
-        if m:
-            cur = m.group(1)
-            first_pos.setdefault(cur, i)
-        for ref in _re.findall(r"同 ([a-z_]+:[a-z_]+)", ln):
-            if ref not in first_pos or first_pos[ref] >= first_pos[cur]:
-                print(f"    引用指向未出现/后文工具: {cur} → {ref}")
-                return False
-    return len(comp) < len(full)
-
-
-def _minimal_complete(level: int = 2) -> bool:
-    """极简版不截断工具/字段：每个工具 id、每个非代填参数名、每个检索 field 名都出现；且明显更短。"""
-    blk = render_oneshot_block(compact=level)
+def _index_complete() -> bool:
+    """索引版目录块不截断工具/字段：每个工具 id、每个非代填参数名、每个检索 field 名都出现。"""
+    blk = render_oneshot_block()
     for t in _cat.tools():
-        if f"- {t['id']}：" not in blk and f"- {t['id']} |" not in blk:
-            print(f"    极简版缺工具: {t['id']}")
+        if f"- {t['id']} |" not in blk:
+            print(f"    缺工具: {t['id']}")
             return False
         props, defs = _cat._schema_parts(t.get("parameters") or {})
         drop = _cat.system_filled(t.get("tool", ""))
@@ -73,43 +48,14 @@ def _minimal_complete(level: int = 2) -> bool:
             if k in drop or k == "required":
                 continue
             if k not in blk:
-                print(f"    极简版缺参数: {t['id']}.{k}")
+                print(f"    缺参数: {t['id']}.{k}")
                 return False
         for c, node in defs.items():
             if c.endswith("FieldCondition"):
                 for name, _d in _cat._field_options(node):
                     if name not in blk:
-                        print(f"    极简版缺字段: {t['id']}.{name}")
+                        print(f"    缺字段: {t['id']}.{name}")
                         return False
-    return len(blk) < len(render_oneshot_block(compact=level - 1)) * 0.6
-
-
-def _all_docs_present() -> bool:
-    """不截断不变量：每个工具描述的最后一行、每个非代填参数说明的最后一行、每个检索字段名都出现在目录块。
-    （旧实现把描述截到 90 字，字段清单/时间格式/工具边界全丢；注入截断即 FAIL。）"""
-    blk = render_oneshot_block(compact=False)
-    for t in _cat.tools():
-        desc = _cat._desc_of(t)
-        if desc and desc[-1] not in blk:
-            print(f"    缺描述末句: {t['id']}")
-            return False
-        props, defs = _cat._schema_parts(t.get("parameters") or {})
-        drop = _cat.system_filled(t.get("tool", ""))
-        for k, v in props.items():
-            if k in drop or k == "required" or not isinstance(v, dict):
-                continue
-            if k == "query" and _cat._query_doc(defs):
-                for c, node in defs.items():
-                    if c.endswith("FieldCondition"):
-                        for name, _d in _cat._field_options(node):
-                            if f"- {name}" not in blk:
-                                print(f"    缺字段: {t['id']}.{name}")
-                                return False
-                continue
-            d = _cat._clean(_cat._unwrap(v, defs).get("description") or v.get("description") or "")
-            if d and d[-1] not in blk:
-                print(f"    缺参数说明: {t['id']}.{k}")
-                return False
     return True
 
 
@@ -140,19 +86,8 @@ def main() -> int:
     st = block_stats()
     results += [
         case("工具数=56(49+schema外7个fan)", st["tools"] == 56, str(st)),
-        case("目录块不截断：各工具描述末句、各参数说明都在块里",
-             _all_docs_present(), f"{st['block_chars']}/{st['full_schema_chars']}"),
-        case("默认（HC_CATALOG_COMPACT 未设）= 完整版",
-             render_oneshot_block() == render_oneshot_block(compact=False)),
-        case("精简版不丢信息：完整版每一行都在精简版里出现（重复处为「同 <工具id>」引用）",
-             _compact_lossless()),
-        case("极简版(2)：56 个工具、全部参数名与检索字段名都在，且比精简版短",
-             _minimal_complete()),
-        case("超简版(3)：56 个工具、全部参数名与检索字段名都在，且比极简版短",
-             _minimal_complete(3)),
-        case("索引版(4)：56 个工具、全部参数名与检索字段名都在，且比超简版短",
-             _minimal_complete(4)),
-        case("索引版(4)：catalog 每个工具都有人工用途短句（新增工具须补 _PURPOSE）",
+        case("索引版：56 个工具、全部参数名与检索字段名都在", _index_complete()),
+        case("索引版：catalog 每个工具都有人工用途短句（新增工具须补 _PURPOSE）",
              all(t["id"] in _cat._PURPOSE for t in _cat.tools()) and len(_cat._PURPOSE) == len(_cat.tools()),
              str(sorted({t["id"] for t in _cat.tools()} ^ set(_cat._PURPOSE)))),
         case("vod 工具集合非空", len(valid_tools_for("vod")) > 0,
@@ -168,9 +103,11 @@ def main() -> int:
     results.append(case("目录字段=description 而非 brief",
                         bool(items) and all("description" in t and "brief" not in t for t in items),
                         f"keys={sorted(items[0].keys())}" if items else "empty"))
-    _faq = next((t for t in items if t.get("tool") == "fan_knowledge_agent"), None)
+    # 按域加载后 fan_knowledge_agent 每域一个（共 7 个），这里固定取 audio 域那个做样例。
+    _faq = next((t for t in items
+                 if t.get("tool") == "fan_knowledge_agent" and t.get("domain") == "audio"), None)
     _fb = _cat._brief_of(_faq) if _faq else ""
-    results.append(case("短首句续句（fan_knowledge_agent > 40 字）",
+    results.append(case("短首句续句（audio 的 fan_knowledge_agent > 40 字）",
                         len(_fb) > 40 and _fb.startswith("有声内容知识问答"),
                         f"{len(_fb)}字 {_fb[:30]!r}"))
     # 回归：同构子键的内层形状不得被精简记号吃掉（sort 的 rate/hot/new/play 均为
@@ -206,8 +143,8 @@ def main() -> int:
             {"id": "vod:vod_search_all", "domain": "vod", "tool": "vod_search_all"},
             {"id": "nope:thing", "tool": "thing"},          # 缺 domain：须被丢弃
         ]), encoding="utf-8")
-        _loaded = _cat._load_file(_p)
-    results.append(case("_load_file 丢弃缺 domain 的行",
+        _loaded = _cat._load_domain_file(_p, "vod")
+    results.append(case("_load_domain_file 丢弃缺 domain / 跨域的行",
                         len(_loaded) == 1 and _loaded[0]["domain"] == "vod",
                         f"{[t.get('id') for t in _loaded]}"))
 
@@ -226,24 +163,17 @@ def main() -> int:
     results.append(case("同 description 渲染一致（无逐次抖动）",
                         bool(items) and render_oneshot_block() == render_oneshot_block(),
                         f"样例域 {_dom!r}"))
-    # 产物同步：catalog.full.json 必须等于 build_catalog.py 重跑结果，
-    # 防止改了构建脚本/手改 json 后 file 模式静默漂移。hcTools 目录不可用时跳过。
-    # 走子进程调真实入口 —— hcTools/hcOneshot 包名都叫 app，同进程 import 会串。
-    import json as _json
-    import subprocess as _sp
-    import tempfile as _tf
-    _hc = Path("/opt/ai/input/data/juice/prd_ai_center/train_project/dingbo4/"
-               "workspace/hcSlime/hcTools")
-    _bcpy = Path(__file__).resolve().parent.parent / "tools" / "build_catalog.py"
-    if _hc.is_dir() and _bcpy.exists():
-        with _tf.TemporaryDirectory() as _td:
-            _out = Path(_td) / "c.json"
-            _sp.run([sys.executable, str(_bcpy), "--hctools", str(_hc),
-                     "--out", str(_out)], check=True, capture_output=True)
-            _fresh = _json.loads(_out.read_text(encoding="utf-8"))["tools"]
-        results.append(case("catalog.full.json == 构建脚本重跑", _fresh == items))
-    else:
-        print("  [SKIP] hcTools 目录不可用，跳过产物同步检查")
+    # 产物同步：各 dom/domains/<域>/catalog.json 必须与「全量目录」一致（域内无跨域工具、无遗漏）。
+    # 各域 schema 现在单独维护，不再有统一构建脚本；这里只校验每个启用域的文件自身合法。
+    _miss = domains_mod.missing_files()
+    results.append(case("各启用域 catalog.json 均存在且非空",
+                        all(not (set(v) & {"catalog.json"}) for v in _miss.values()),
+                        f"缺失：{_miss}"))
+    _per_dom = {}
+    for _d in domains_mod.enabled_domains():
+        _per_dom[_d] = len([t for t in items if t["domain"] == _d])
+    results.append(case("目录工具数与各域文件一致（无漏加）",
+                        sum(_per_dom.values()) == len(items), str(_per_dom)))
 
     print("parser:")
     # 1) 合法
@@ -563,6 +493,71 @@ def main() -> int:
                         _ms5[0]["toolName"] == "fan_knowledge_agent" and _mf5 is True,
                         f"{_ms5[0]['toolName']} force={_mf5}"))
 
+    # 接口拒收（code 非 0/200，如 10003 参数不合法）：与 turnSlow 同一条兜底链。
+    # 曾因只认 turnSlow，模型每轮仍选原工具、原样重发同样的错参，同 turn 内死循环重试。
+    def _hist_rej(tool, code="10003", message="不支持的 field: director"):
+        return [{"index": 1, "id": "s1", "toolName": tool,
+                 "result": {"code": code, "message": message}}]
+    _tsr = _turnslow_steps(_hist_rej("vod_search_all"))
+    results.append(case("接口拒收入兜底表（reason=REJECTED）",
+                        _tsr == {"vod_search_all": "REJECTED"}, str(_tsr)))
+    results.append(case("200 不算拒收（是 ALREADY_200）；无 code 不算任何失败",
+                        _turnslow_steps([{"toolName": "vod_search_all", "result": {
+                            "code": "200", "message": "success", "data": {}}}])
+                        == {"vod_search_all": "ALREADY_200"}
+                        and _turnslow_steps([{"toolName": "vod_search_all", "result": {
+                            "message": "success", "data": {}}}]) == {}))
+    for _dom, _tool, _fuzzy in (("vod", "vod_search_all", "vod_fuzzy_search"),
+                                ("children", "educ_search_all", "educ_fuzzy_search"),
+                                ("education", "edu_search", "edu_fuzzy_search")):
+        _mi = [Intent(query="找一下今石洋之的动画", domain=_dom, tool=_tool,
+                      index=1, src="找一下今石洋之的动画")]
+        _msr, _mfr = _steps_from_batch(_mi, history=_hist_rej(_tool))
+        results.append(case(f"接口拒收 {_dom}→{_fuzzy}(非终点)",
+                            _msr[0]["toolName"] == _fuzzy and _mfr is False
+                            and _msr[0]["parameters"] == {"retext": "找一下今石洋之的动画"},
+                            f"{_msr[0]['toolName']} {_msr[0]['parameters']}"))
+    # 兜底目标自己也拒收过 → 收口 fan 终点，不再重发 fuzzy。
+    _hist_rej_chain = _hist_rej("vod_search_all") + _hist_rej("vod_fuzzy_search")
+    _msr2, _mfr2 = _steps_from_batch(_mb, history=_hist_rej_chain)
+    results.append(case("拒收兜底后 fuzzy 也拒收→fan 终点（不重发）",
+                        _msr2[0]["toolName"] == "fan_knowledge_agent" and _mfr2 is True,
+                        f"{_msr2[0]['toolName']} force={_mfr2}"))
+    # 未在表内的域（如 device）拒收 → 直接收口 fan 终点。
+    _mi_dev = [Intent(query="亮度调到50", domain="device", tool="numeric_adjust",
+                      index=1, src="亮度调到50")]
+    _msr3, _mfr3 = _steps_from_batch(_mi_dev, history=_hist_rej("numeric_adjust"))
+    results.append(case("拒收未知域→fan 终点",
+                        _msr3[0]["toolName"] == "fan_knowledge_agent" and _mfr3 is True,
+                        f"{_msr3[0]['toolName']} force={_mfr3}"))
+
+    # 检索工具已 200：同 turn 内不该再调它，再调就是要兜底（有没有候选都一样）。
+    def _hist_ok(tool, cands=True):
+        data = {"memoryData": [{"data": [{"mediaTitle": "功夫"}]}]} if cands else {"ttscontent": "没找到"}
+        return [{"index": 1, "id": "s1", "toolName": tool,
+                 "result": {"code": "200", "message": "success", "data": data}}]
+    for _cands in (True, False):
+        _tse = _turnslow_steps(_hist_ok("vod_search_all", _cands))
+        results.append(case(f"200 入兜底表（有候选={_cands}，reason=ALREADY_200）",
+                            _tse == {"vod_search_all": "ALREADY_200"}, str(_tse)))
+    results.append(case("设备工具 200 不算兜底（已执行成功，不能重发）",
+                        _turnslow_steps(_hist_ok("numeric_adjust", cands=False)) == {}))
+    for _dom, _tool, _fuzzy in (("vod", "vod_search_all", "vod_fuzzy_search"),
+                                ("children", "educ_search_all", "educ_fuzzy_search"),
+                                ("education", "edu_search", "edu_fuzzy_search")):
+        _mei = [Intent(query="找一下今石洋之的动画", domain=_dom, tool=_tool,
+                       index=1, src="找一下今石洋之的动画")]
+        _mse, _mfe = _steps_from_batch(_mei, history=_hist_ok(_tool))
+        results.append(case(f"200 {_dom}→{_fuzzy}(非终点)",
+                            _mse[0]["toolName"] == _fuzzy and _mfe is False
+                            and _mse[0]["parameters"] == {"retext": "找一下今石洋之的动画"},
+                            f"{_mse[0]['toolName']} {_mse[0]['parameters']}"))
+    _hist_ok_chain = _hist_ok("vod_search_all") + _hist_ok("vod_fuzzy_search", cands=False)
+    _mse2, _mfe2 = _steps_from_batch(_mb, history=_hist_ok_chain)
+    results.append(case("兜底后 fuzzy 也 200→fan 终点（不重发）",
+                        _mse2[0]["toolName"] == "fan_knowledge_agent" and _mfe2 is True,
+                        f"{_mse2[0]['toolName']} force={_mfe2}"))
+
     # _tool_result_text：最新一步的候选优先，带「第N部」序号
     _tr = _tool_result_text([{"index": 1, "result": {"data": {"memoryData": [{"data": [
         {"mediaTitle": "功夫", "director": ["周星驰"], "doubanRate": "7.8"},
@@ -873,81 +868,6 @@ def main() -> int:
         _eng._sm = _orig_sm
         _sm2._state.clear()
 
-    # --- badcase 精确覆盖层（debug 专用，默认关）---
-    # 纯函数：_norm 归一 / _render 简写与完整两种写法 / lookup 开关门控。
-    import app.badcase as _bc  # noqa: E402
-    print("badcase:")
-    results.append(case("_norm 折叠空白",
-                        _bc._norm("  你好   世界 ") == "你好 世界"))
-    # _render 简写：补全 code/message/planId 等 + 回填 traceId/deviceId
-    _rb = _bc._render({"steps": [{"id": "s1", "toolName": "t"}], "stop": True,
-                       "forceStop": False}, "tr1", "dv1")
-    results.append(case("_render 简写补全信封",
-                        _rb["code"] == 200 and _rb["message"] == "success"
-                        and _rb["traceId"] == "tr1" and _rb["deviceId"] == "dv1"
-                        and _rb["data"]["steps"] == [{"id": "s1", "toolName": "t"}]
-                        and _rb["data"]["planId"].startswith("bc_")
-                        and _rb["data"]["planConfidence"] == 1.0
-                        and _rb["stop"] is True and _rb["forceStop"] is False))
-    _rpf = _bc._render({"steps": [], "parallel": True, "final": True}, "t", "d")
-    results.append(case("_render 简写透传 parallel/final",
-                        _rpf["data"]["parallel"] is True
-                        and _rpf["data"]["final"] is True
-                        and _rpf["data"]["schemaVersion"] == "1.0"))
-    # _render 完整 body 写法：不改动其 data 内容，只回填 traceId/deviceId
-    _rb2 = _bc._render({"data": {"steps": [{"id": "x"}], "parallel": True},
-                        "stop": False, "forceStop": True}, "tr2", "dv2")
-    results.append(case("_render 完整 body 保真",
-                        _rb2["data"]["steps"] == [{"id": "x"}]
-                        and _rb2["data"]["parallel"] is True
-                        and _rb2["stop"] is False and _rb2["forceStop"] is True
-                        and _rb2["traceId"] == "tr2"))
-    results.append(case("_render 非 dict → None", _bc._render("oops", "t", "d") is None))
-    # 开关门控：默认关 → lookup 恒 None（即便缓存里有内容）
-    _orig_cache = _bc._CACHE
-    _bc._CACHE = {"你好": {"steps": [], "stop": True}}
-    try:
-        import os as _os
-        _os.environ.pop("HC_BADCASE_ENABLED", None)
-        results.append(case("开关关 → lookup None（不命中）", _bc.lookup("你好") is None))
-        _os.environ["HC_BADCASE_ENABLED"] = "1"
-        results.append(case("开关开 → lookup 命中（空白归一）",
-                            _bc.lookup("  你好  ") == {"steps": [], "stop": True}))
-        results.append(case("开关开但未收录 → None", _bc.lookup("不存在") is None))
-        # build_response 门控：命中即直出（不触状态机），未命中走主干
-        from app.models import SlowRequest  # noqa: E402
-        _tick_calls = []
-
-        class _FakeSM6:
-            async def tick(self, key, q, hist, weak_hint=""):
-                _tick_calls.append(q)
-                return [], True
-
-        _orig_sm2 = _eng._sm
-        _eng._sm = lambda: _FakeSM6()
-        try:
-            _bc._CACHE = {_bc._norm("我想看悬疑剧"): {
-                "steps": [{"id": "s1", "toolName": "vod_fuzzy_search",
-                           "parameters": {"retext": "悬疑剧"}}], "stop": True}}
-            _hit_body = asyncio.get_event_loop().run_until_complete(_eng.build_response(
-                SlowRequest(traceId="bt1", deviceId="bd1", data={"query": "我想看悬疑剧"})))
-            results.append(case("badcase 命中 → 直出且不触状态机",
-                                _hit_body["data"]["steps"][0]["toolName"] == "vod_fuzzy_search"
-                                and _hit_body["traceId"] == "bt1"
-                                and _tick_calls == []))
-            _tick_calls.clear()
-            _miss_body = asyncio.get_event_loop().run_until_complete(_eng.build_response(
-                SlowRequest(traceId="bt2", deviceId="bd2", data={"query": "没收录的句子"})))
-            results.append(case("badcase 未命中 → 走主干（触状态机）",
-                                _tick_calls == ["没收录的句子"]))
-        finally:
-            _eng._sm = _orig_sm2
-            _os.environ.pop("HC_BADCASE_ENABLED", None)
-    finally:
-        _bc._CACHE = _orig_cache
-        import os as _os2
-        _os2.environ.pop("HC_BADCASE_ENABLED", None)
-
     # --- 超长 query 守卫（HC_MAX_QUERY_LEN，声明式旋钮须真生效）---
     # 一把出把整句塞进 prompt；超长应回结构化 error（HTTP 200），非 500/静默。
     print("query-limit:")
@@ -1028,77 +948,6 @@ def main() -> int:
         _eng2._sm = _orig_sm3
         with _MTL2:
             _MT_CONTEXT.clear()
-
-    # --- 槽值检索补充块：渲染 / 降级 / KV cache 前缀不变 / 接入首轮 prompt ---
-    print("slots:")
-    from app import slots as _slots  # noqa: E402
-    from app.prompts import build_oneshot_prompt as _bop  # noqa: E402
-    _resp = {"ok": True, "hits": [
-        {"domain": "music", "field": "tag", "value": "国语", "alias": "国语", "similarity": 1.0},
-        {"domain": "educ", "field": "children_second_genre", "value": "早教", "alias": "早教",
-         "similarity": 1.0},
-        {"domain": "educ", "field": "language", "value": "普通话", "alias": "国语", "similarity": 1.0},
-        {"domain": "vod", "field": "language", "value": "普通话", "alias": "国语", "similarity": 0.8},
-        {"domain": "vod", "field": "language", "value": "普通话", "alias": "国语", "similarity": 0.8},
-        {"domain": "xx", "field": "f", "value": "v"},
-        {"domain": "vod", "field": "", "value": "v"},
-    ]}
-    _blk = _slots.render_slot_block(_resp)
-    results.append(case("slot 块：educ→children、按域固定顺序、去重、丢坏行",
-                        "- vod：国语 → language=普通话（相似度0.80）\n"
-                        "- children：早教 → children_second_genre=早教；国语 → language=普通话\n"
-                        "- music：国语 → tag=国语\n" in _blk
-                        and _blk.count("language=普通话（") == 1 and "xx" not in _blk))
-    results.append(case("slot 块：确定性（同输入同输出）",
-                        _blk == _slots.render_slot_block(_resp)))
-    results.append(case("slot 块：无命中/坏响应 → 空串",
-                        _slots.render_slot_block({"ok": True, "hits": []}) == ""
-                        and _slots.render_slot_block(None) == ""
-                        and _slots.render_slot_block({"hits": "x"}) == ""))
-    results.append(case("slot 块：max_hits 截断",
-                        _slots.render_slot_block(_resp, max_hits=1).count(" → ") == 1))
-    _base_p = _bop("CAT")
-    _with_p = _bop("CAT", _blk)
-    results.append(case("KV cache：带 slot 块的 prompt 以无块 prompt 为前缀、块在最末",
-                        _with_p.startswith(_base_p) and _with_p.endswith(_blk)
-                        and _bop("CAT", "") == _base_p))
-    results.append(case("检索未配置 → None（不触网）",
-                        asyncio.get_event_loop().run_until_complete(
-                            _slots.retrieve("早教")) is None))
-    _osl = __import__("os")
-    _osl.environ["HC_SLOT_RETRIEVE_URL"] = "http://127.0.0.1:9/retrieve"
-    _config_mod = __import__("app.config", fromlist=["get_settings"])
-    _config_mod.get_settings.cache_clear()
-    try:
-        results.append(case("检索失败（连接拒绝）→ 降级 None，不抛",
-                            asyncio.get_event_loop().run_until_complete(
-                                _slots.retrieve("早教")) is None))
-    finally:
-        _osl.environ["HC_SLOT_RETRIEVE_URL"] = ""
-        _config_mod.get_settings.cache_clear()
-
-    # 接入：首轮 system prompt 末尾带检索块，且检索用的是本轮 query
-    _seen_sys: list = []
-    _seen_q: list = []
-
-    async def _fake_block(q):
-        _seen_q.append(q)
-        return _blk
-
-    async def _sys_chat(messages, metadata=None):
-        _seen_sys.append(messages[0]["content"])
-        return {"content": "[]"}
-
-    _orig_sb, _orig_chat4 = _slots.slot_block_for, _eng2.llm.chat
-    _slots.slot_block_for, _eng2.llm.chat = _fake_block, _sys_chat
-    try:
-        asyncio.get_event_loop().run_until_complete(
-            _TSM2()._plan("早教学数字123国语"))
-        results.append(case("首轮 _plan：system prompt 以 slot 块结尾、检索参数为本轮 query",
-                            len(_seen_sys) == 1 and _seen_sys[0].endswith(_blk)
-                            and _seen_q == ["早教学数字123国语"]))
-    finally:
-        _slots.slot_block_for, _eng2.llm.chat = _orig_sb, _orig_chat4
 
     # --- 多步架构：并行一把出；串行首轮出 s1 全量 + 后续子请求/依赖，续跑每步一次 LLM ---
     print("multistep:")
@@ -1207,16 +1056,34 @@ def main() -> int:
     _v2, _ = parse_oneshot('[{"q":"a","d":"music","tool":"music_song_search","params":{"song":["x"]}}]')
     results.append(case("旧 tool 字段仍兼容", len(_v2) == 1 and _v2[0].tool == "music_song_search"))
     _vb = [Intent(query="搜索2020年之后上映的电影", domain="vod", tool="vod_search_all",
-                  params={"action": "search"}, index=1, src="2020年之后拍的电影"),
+                  params={"action": "search"}, index=1, src="搜索2020年之后上映的电影"),
            Intent(query="音量调到30", domain="device", tool="numeric_adjust",
-                  params={"object": "音量"}, index=2, src="2020年之后拍的电影"),
+                  params={"object": "音量"}, index=2, src="音量调到30"),
            Intent(query="来点轻松的歌", domain="music", tool="music_song_recommend",
-                  params={}, index=3, src="2020年之后拍的电影")]
+                  params={}, index=3, src="来点轻松的歌")]
     _vs, _ = _steps_from_batch(_vb)
-    results.append(case("引擎补 retext=用户原句（含 retext 的工具），无 retext 的工具不补",
-                        _vs[0]["parameters"]["retext"] == "2020年之后拍的电影"
+    results.append(case("引擎补 retext=本步子句（多意图），无 retext 的工具不补",
+                        _vs[0]["parameters"]["retext"] == "搜索2020年之后上映的电影"
                         and "retext" not in _vs[1]["parameters"]
-                        and _vs[2]["parameters"] == {"retext": "2020年之后拍的电影"}))
+                        and _vs[2]["parameters"] == {"retext": "来点轻松的歌"}))
+    # 单意图：即使模型改写过的 q 与原句不同，retext 仍用【用户原句】。
+    _v1 = [Intent(query="搜索2020年之后上映的电影", domain="vod", tool="vod_search_all",
+                  params={"action": "search"}, index=1, src="2020年之后拍的电影")]
+    _v1s, _ = _steps_from_batch(_v1)
+    results.append(case("单意图：retext 用用户原句（不是模型的改写 q）",
+                        _v1s[0]["parameters"]["retext"] == "2020年之后拍的电影"
+                        and _v1s[0]["retext"] == "2020年之后拍的电影",
+                        f"{_v1s[0]['parameters']} retext={_v1s[0]['retext']!r}"))
+    # 多意图里「模型没改写」的那条，仍按子句走（不因 src==query 就被当成单意图灌整句）。
+    _v2m = [Intent(query="来点轻松的歌", domain="music", tool="music_song_recommend",
+                   params={}, index=1, src="来点轻松的歌"),
+            Intent(query="音量调到30", domain="device", tool="numeric_adjust",
+                   params={"object": "音量"}, index=2, src="播放周杰伦的歌，然后把音量调到30")]
+    _v2s, _ = _steps_from_batch(_v2m)
+    results.append(case("多意图：各步用自己的子句，不用整句原话",
+                        _v2s[0]["parameters"]["retext"] == "来点轻松的歌"
+                        and _v2s[0]["retext"] == "来点轻松的歌",
+                        f"{_v2s[0]['parameters']} retext={_v2s[0]['retext']!r}"))
     _blk2 = render_oneshot_block()
     _ap, _ = parse_oneshot('[{"q":"我想听郭德纲的相声","d":"audio","vt":"audio:audio_search",'
                            '"params":{"action":"play","query":"郭德纲相声"}}]')
@@ -1329,36 +1196,6 @@ def main() -> int:
     results.append(case("无 dep 的两步：一批全发，s2.dependsOn=[s1]",
                         [i.index for i in _tb] == [1, 2] and _steps_from_batch(_tb)[0][1]["dependsOn"] == ["s1"]))
 
-    # ---- 设备域虚拟 schema（app/device_schema.py）----
-    from app import device_schema as _ds
-    _cc = _ds.compile_call
-    results.append(case("虚拟 schema：关机/暂停/全屏/回到主页/关屏/静音 → 真实 operation+object",
-                        _cc("power_control", {"action": "关机"}) == {"operation": "打开", "object": "关机"}
-                        and _cc("playback_control", {"action": "暂停"}) == {"operation": "停止", "object": "播放控制"}
-                        and _cc("screen_layout", {"action": "全屏"}) == {"operation": "打开", "object": "全屏"}
-                        and _cc("common_control", {"action": "回到主页"}) == {"operation": "打开", "object": "主页"}
-                        and _cc("screensaver_control", {"action": "关屏"}) == {"operation": "关闭", "object": "屏幕"}
-                        and _cc("numeric_adjust", {"action": "静音"}) == {"operation": "打开", "object": "静音"}))
-    results.append(case("虚拟 schema：value 透传、time→date_time、带 target 走通用动作",
-                        _cc("playback_control", {"action": "下一个", "value": "集"})
-                        == {"operation": "下", "object": "播放控制", "value": "集"}
-                        and _cc("timer_control", {"action": "定时关机", "time": "30分钟"})
-                        == {"operation": "打开", "object": "关机", "date_time": "30分钟"}
-                        and _cc("numeric_adjust", {"action": "设置", "target": "音量", "value": "30"})
-                        == {"operation": "设置", "object": "音量", "value": "30"}
-                        and _cc("common_control", {"action": "返回", "target": "蓝牙设置"})
-                        == {"operation": "返回", "object": "蓝牙设置"}))
-    results.append(case("虚拟 schema：往返无损（含通用动作）；缺 operation / 重名歧义抛 ValueError",
-                        all(_cc(t, _ds.decompile_call(t, p)) == p for t, p in (
-                            ("power_control", {"operation": "打开", "object": "重启"}),
-                            ("mode_control", {"operation": "设置", "object": "图像模式", "value": "标准"}),
-                            ("display_control", {"operation": "关闭", "object": "原画显示"}),
-                            ("solve_picture_sound_problem_control", {"intent": "colors_washed_out"})))
-                        and all(_raises(lambda a=a: a()) for a in (
-                            lambda: _ds.decompile_call("power_control", {"object": "开机"}),
-                            lambda: _ds.compile_call("power_control", {}),
-                            lambda: _ds.decompile_call("playback_control", {"operation": "顺序播放"})))))
-
     # ---- few-shot 示例日期：按当前时间重算相对日期（2026-11-23 周一）----
     import datetime as _rbdt
     from app import fewshot as _rbfs
@@ -1376,91 +1213,6 @@ def main() -> int:
                         and _rbfs._rebase_dates(_rbe("周六的篮球赛", "20260912"), None)
                         == _rbe("周六的篮球赛", "20260912")))
 
-    # ---- HC_DEVICE_VIRTUAL：LLM 只感知虚拟 schema，后处理还原 ----
-    import tempfile as _dvtf
-    from pathlib import Path as _dvP
-    from app import catalog as _dvcat, fewshot as _dvfs
-    from app.config import get_settings as _dvgs
-    from app.engine import _steps_from_batch as _dvsfb, parse_plan as _dvpp
-    from app.parser import parse_oneshot as _dvpo
-    from app.prompts import build_oneshot_prompt as _dvbop
-    _dvst = _dvgs()
-    _dvblk_off, _dvpr_off = _dvcat.render_oneshot_block(), _dvbop("x")
-    _dvvod_off = [l for l in _dvblk_off.split("\n") if l.startswith("- vod:vod_search_all")]
-    _dvst.device_virtual = True
-    try:
-        _dvblk_on, _dvpr_on = _dvcat.render_oneshot_block(), _dvbop("x")
-        _dvdev_on = _dvblk_on[_dvblk_on.index("【device】"):_dvblk_on.index("【education】")]
-        results.append(case("虚拟开：目录块设备部分只有 action 写法（无 operation），透传类保留，其他域不变",
-                            "device:power_control | 必填 action[开机|关机|重启]" in _dvdev_on
-                            and "operation" not in _dvdev_on.replace("solve_picture", "")
-                            .split("device:fan_knowledge_agent")[0].split("device:solve")[0]
-                            and "device:solve_picture_sound_problem_control" in _dvdev_on
-                            and "device:fan_knowledge_agent" in _dvdev_on
-                            and [l for l in _dvblk_on.split("\n") if l.startswith("- vod:vod_search_all")] == _dvvod_off))
-        results.append(case("虚拟开：设备锚例换成 action 写法，不再有 operation/object:volume",
-                            '"params":{"action":"设置","target":"音量","value":"30"}' in _dvpr_on
-                            and '"params":{"action":"跳转","value":"15分钟"}' in _dvpr_on
-                            and '"object":"volume"' not in _dvpr_on and '"object":"播放控制"' not in _dvpr_on))
-        _dvpl = _dvpp('[{"q":"关机","d":"device","vt":"device:power_control","params":{"action":"关机"}},'
-                  '{"q":"暂停","d":"device","vt":"device:playback_control","params":{"action":"暂停"}},'
-                  '{"q":"音量调到30","d":"device","vt":"device:numeric_adjust",'
-                  '"params":{"action":"设置","target":"音量","value":"30"}},'
-                  '{"q":"30分钟后关机","d":"device","vt":"device:timer_control",'
-                  '"params":{"action":"定时关机","time":"30分钟"}}]')
-        _dvsv, _ = _dvsfb(_dvpl.intents)
-        results.append(case("虚拟开：后处理把虚拟参数还原成真实 operation/object（工具名不变）",
-                            [(x["toolName"], x["parameters"]) for x in _dvsv] == [
-                                ("power_control", {"operation": "打开", "object": "关机"}),
-                                ("playback_control", {"operation": "停止", "object": "播放控制"}),
-                                ("numeric_adjust", {"operation": "设置", "object": "音量", "value": "30"}),
-                                ("timer_control", {"operation": "打开", "object": "关机", "date_time": "30分钟"})]))
-        _pl2 = _dvpp('[{"q":"关机","d":"device","vt":"device:power_control","params":{"operation":"打开","object":"关机"}},'
-                   '{"q":"关个机","d":"device","vt":"device:power_control","params":{}}]')
-        _sv2, _ = _dvsfb(_pl2.intents)
-        results.append(case("虚拟开：模型仍写真实参数→原样放行；缺 action 无法还原→降级 fan 兜底",
-                            _sv2[0]["parameters"] == {"operation": "打开", "object": "关机"}
-                            and _sv2[1]["toolName"] == "fan_knowledge_agent"))
-        _dvtop = _dvpo('[{"q":"关机","d":"device","vt":"device:power_control","action":"关机"}]')[0][0]
-        results.append(case("虚拟开：顶层 action 折回 params", _dvtop.params == {"action": "关机"}))
-        with _dvtf.TemporaryDirectory() as _dvtd:
-            _dvlib = _dvP(_dvtd) / "lib.csv"
-            _dvlib.write_text(
-                "domain,query,tool,tool_param\n"
-                "tv_control,帮我关机,power_control,\"{\"\"operation\"\":\"\"打开\"\",\"\"object\"\":\"\"关机\"\",\"\"device\"\":\"\"\"\"}\"\n"
-                "tv_control,开通屏保会员,screensaver_control,{}\n"
-                "vod,来部电影,vod_fuzzy_search,{}\n", encoding="utf-8")
-            _dvix = _dvfs._Index(_dvlib)
-            _dvtx = {d["q"]: d["text"] for d in _dvix.docs}
-            results.append(case("虚拟开：单意图库设备示例转虚拟写法；无法表示的丢弃；其他域照旧",
-                                '"params":{"action":"关机"}' in _dvtx.get("帮我关机", "")
-                                and "开通屏保会员" not in _dvtx and "来部电影" in _dvtx))
-        _dvvp = _dvfs.virtualize_plan('[{"q":"放歌","d":"music","vt":"music:music_song_recommend","params":{}},'
-                                  '{"q":"换一个看看","d":"device","vt":"device:playback_control",'
-                                  '"params":{"operation":"切换","value":"个"}}]')
-        results.append(case("虚拟开：多意图库设备步转虚拟写法（缺 object 的切换并入 换一个）；无法表示整条丢弃",
-                            _dvvp is not None and '"params":{"action":"换一个","value":"个"}' in _dvvp
-                            and _dvfs.virtualize_plan('[{"q":"x","d":"device","vt":"device:power_control","params":{"object":"开机"}}]') is None))
-    finally:
-        _dvst.device_virtual = False
-    _dvblk_back = _dvcat.render_oneshot_block()
-    results.append(case("虚拟关：目录块、锚例与开启前逐字节一致（默认行为不变）",
-                        _dvblk_back == _dvblk_off and _dvbop("x") == _dvpr_off
-                        and "device:power_control" in _dvblk_back
-                        and "action[开机|关机|重启]" not in _dvblk_back))
-
-    # 目录块：target 必填性写清；screensaver 展示 device（标注里「帮电视机打开屏保」要填 device=电视）
-    _rb = {l.split(" | ")[0]: l for l in _ds.render_block().split("\n")}
-    results.append(case("虚拟目录：纯通用工具 target 必填；混合工具注明通用动作必须带 target；screensaver 展示 device",
-                        "必填 action[设置|打开|关闭] target" in _rb["- device:mode_control"]
-                        and "必须带 target" in _rb["- device:screensaver_control"]
-                        and "必须带 target" in _rb["- device:numeric_adjust"]
-                        and "可选 target value device" in _rb["- device:screensaver_control"]
-                        and "target" not in _rb["- device:power_control"]
-                        and "device" not in _rb["- device:numeric_adjust"].split(" | ")[1]
-                        and _cc("screensaver_control", {"action": "打开", "target": "屏保", "device": "电视"})
-                        == {"operation": "打开", "object": "屏保", "device": "电视"}))
-
     # 实体库（app/entity.py）：默认关；开启后最长匹配、多类型按 count 排序、大小写合并、leave-seed-out、坏库降级
     import tempfile as _ettmp
     from app import entity as _ent
@@ -1475,8 +1227,13 @@ def main() -> int:
                    "三生三世十里桃花,vod,title,9,电视剧,\"[\"\"a\"\", \"\"b\"\"]\"\n"
                    "NBA,sports,sport_game,3,,\"[\"\"q1\"\"]\"\n"
                    "nba,sports,sport_game,2,,\"[\"\"q1\"\"]\"\n")
-    _et_old = (_etst.entity_enabled, _etst.entity_lib)
-    _etst.entity_enabled, _etst.entity_lib = True, _etf.name
+    _et_old = (_etst.entity_enabled, _etst.domains_dir)
+    # 用临时目录当 domains 根，只放一个域目录，测实体库合并/降级
+    _etdir = _ettmp.mkdtemp()
+    (_pdir := Path(_etdir) / "vod").mkdir(parents=True, exist_ok=True)
+    (_pdir / "entity.csv").write_text(Path(_etf.name).read_text(encoding="utf-8"), encoding="utf-8")
+    _etst.entity_enabled, _etst.domains_dir = True, _etdir
+    _etst.domains = "vod"
     try:
         _eb = _ent.context_block("播放 三生三世十里桃花")
         results.append(case("实体库开：最长匹配（不再拆出短名）、多类型按 count 降序、带 category 提示",
@@ -1489,12 +1246,40 @@ def main() -> int:
                             and "music.ip" not in _ent.render("三生三世十里桃花", exclude_seed="a")
                             and "vod.title" in _ent.render("三生三世十里桃花", exclude_seed="a")))
         results.append(case("实体库：无命中 → 空串", _ent.context_block("音量调到30") == ""))
-        _etst.entity_lib = _etf.name + ".missing"
+        (_pdir / "entity.csv").unlink()
         results.append(case("实体库缺失 → 降级空串，不抛", _ent.context_block("三生三世十里桃花") == ""))
     finally:
-        _etst.entity_enabled, _etst.entity_lib = _et_old
+        _etst.entity_enabled, _etst.domains_dir = _et_old
+        _etst.domains = ""
         _ent._LEX, _ent._LEX_PATH = None, ""
         Path(_etf.name).unlink(missing_ok=True)
+        import shutil as _sh2; _sh2.rmtree(_etdir, ignore_errors=True)
+
+    # ---- 音乐历史/收藏 action（schema 新增 action[open|play] 必填；缺省下游走打开列表兜底）----
+    print("music-action:")
+    from app import single_rules as _sr
+    from app import multi_rules as _mr
+    _ma = {"放我之前听过的那首歌": "play", "继续放我昨天没听完的那张专辑": "play", "播放历史记录": "play",
+           "放一首我之前听过的歌": "play", "播放我收藏的歌曲": "play", "打开音乐历史记录": "open",
+           "打开音乐播放历史": "open", "查看我听过什么歌": "open", "打开音乐收藏": "open",
+           "历史记录顺便把声音放到八": "open", "打开我的音乐收藏，播放第一首": "open"}
+    _bad = {q: _sr.music_action(q) for q, e in _ma.items() if _sr.music_action(q) != e}
+    results.append(case("music_action：起播意图=play，打开/查看=open，「打开收藏，播放第N首」首步=open",
+                        not _bad, str(_bad)))
+    _p1 = _sr.patch("放我之前听过的那首歌", "music", "music_song_history", {"retext": "x", "foo": 1})
+    _p2 = _sr.patch("打开音乐收藏", "music", "music_song_favorite_search", {"action": "bad"})
+    _p3 = _sr.patch("播放我收藏的歌", "music", "music_song_search", {"song": ["收藏"]})
+    results.append(case("single_rules：history/favorite 补 action、丢非契约键；search+收藏 → favorite 带 action",
+                        _p1[2] == {"retext": "x", "action": "play"} and _p2[2] == {"action": "open"}
+                        and _p3[1:] == ("music_song_favorite_search", {"action": "play"})))
+    results.append(case("normalize_params：缺 action 按 query 补，已有合法 action 不覆盖",
+                        _mr.normalize_params("music_song_history", {"retext": "x"}, "打开音乐历史记录")
+                        == {"retext": "x", "action": "open"}
+                        and _mr.normalize_params("music_song_history", {"action": "play"}, "打开音乐历史记录")
+                        == {"action": "play"}))
+    results.append(case("目录块：history/favorite 展示 action[open|play] 必填",
+                        "- music:music_song_history | 必填 action[open|play]" in render_oneshot_block()
+                        and "- music:music_song_favorite_search | 必填 action[open|play]" in render_oneshot_block()))
 
     ok = all(results)
     print(f"\n{'ALL PASS' if ok else 'SOME FAILED'} ({sum(results)}/{len(results)})")

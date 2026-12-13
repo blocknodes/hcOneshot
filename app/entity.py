@@ -6,7 +6,7 @@
 开关 HC_ENTITY_ENABLED（默认关）。开启后首轮 system prompt 最末尾追加「实体库参考」块
 （在 few-shot / 槽值块之后，前缀 KV cache 不受影响）。
 
-库 CSV 列：name,domain,field,count[,hint,seeds]（由 tools/build_entity_lib.py 生成）。
+库 CSV 列：name,domain,field,count[,hint,seeds]，每域一份 domains/<域>/entity.csv。
   · 同一名字可有多条（多种类型），按 count 降序展示；
   · seeds 仅供评测做 leave-seed-out（exclude_seed），运行期不用。
 确定性：同一 query + 同一库 → 同一文本。库缺失/坏行一律降级为空块，不影响主干。
@@ -21,6 +21,7 @@ import threading
 from pathlib import Path
 
 from .config import _BASE, get_settings
+from . import domains
 
 logger = logging.getLogger("hcOneshot.entity")
 
@@ -45,25 +46,28 @@ def _nq(s: str) -> str:
 
 
 class _Lexicon:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, paths: Path | list[Path]) -> None:
+        """paths：各启用域的 domains/<域>/entity.csv，合并成同一张实体库。"""
         self.by: dict[str, list[dict]] = {}
-        for r in csv.DictReader(open(path, encoding="utf-8-sig")):
-            name, d, f = (r.get("name") or "").strip(), (r.get("domain") or "").strip(), (r.get("field") or "").strip()
-            if len(_nq(name)) < 2 or not d or not f:
-                continue
-            try:
-                count = int(r.get("count") or 1)
-                seeds = frozenset(json.loads(r.get("seeds") or "[]"))
-            except (ValueError, TypeError):
-                continue
-            ents = self.by.setdefault(_nq(name), [])
-            same = next((e for e in ents if e["domain"] == d and e["field"] == f), None)
-            if same:                              # 只差大小写/空白的同类条目合并（NBA / nba）
-                same["count"] += count
-                same["seeds"] |= seeds
-                continue
-            ents.append({"name": name, "domain": d, "field": f, "count": count,
-                         "hint": (r.get("hint") or "").strip(), "seeds": seeds})
+        paths = paths if isinstance(paths, (list, tuple)) else [paths]
+        for path in paths:
+            for r in csv.DictReader(open(path, encoding="utf-8-sig")):
+                name, d, f = (r.get("name") or "").strip(), (r.get("domain") or "").strip(), (r.get("field") or "").strip()
+                if len(_nq(name)) < 2 or not d or not f:
+                    continue
+                try:
+                    count = int(r.get("count") or 1)
+                    seeds = frozenset(json.loads(r.get("seeds") or "[]"))
+                except (ValueError, TypeError):
+                    continue
+                ents = self.by.setdefault(_nq(name), [])
+                same = next((e for e in ents if e["domain"] == d and e["field"] == f), None)
+                if same:                          # 只差大小写/空白的同类条目合并（NBA / nba）
+                    same["count"] += count
+                    same["seeds"] |= seeds
+                    continue
+                ents.append({"name": name, "domain": d, "field": f, "count": count,
+                             "hint": (r.get("hint") or "").strip(), "seeds": seeds})
         for v in self.by.values():
             v.sort(key=lambda e: (-e["count"], e["domain"], e["field"]))
         self.max_len = max((len(k) for k in self.by), default=0)
@@ -93,15 +97,18 @@ _LOCK = threading.Lock()
 
 
 def _lexicon() -> _Lexicon | None:
+    """各启用域的 domains/<域>/entity.csv 合并；一个都没有或全失败 → None（降级为无实体块）。"""
     global _LEX, _LEX_PATH
-    p = Path(get_settings().entity_lib)
-    path = p if p.is_absolute() else _BASE / p
+    paths = domains.enabled_paths("entity.csv")
+    if not paths:
+        return None
+    key = ",".join(str(p) for p in paths)
     with _LOCK:
-        if _LEX is None or _LEX_PATH != str(path):
+        if _LEX is None or _LEX_PATH != key:
             try:
-                _LEX = _Lexicon(path)
-                _LEX_PATH = str(path)
-                logger.info("实体库载入：%s（%d 个名字）", path, len(_LEX.by))
+                _LEX = _Lexicon(paths)
+                _LEX_PATH = key
+                logger.info("实体库载入：%s（%d 个名字）", key, len(_LEX.by))
             except (OSError, csv.Error) as exc:
                 logger.warning("实体库载入失败（降级为无实体块）：%s", exc)
                 return None

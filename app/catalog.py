@@ -1,7 +1,7 @@
-"""工具目录：读本地编译产物 `catalog.full.json`，渲染成【精简参数块】供一把出 prompt 注入。
+"""工具目录：按域读 `domains/<域>/catalog.json`，渲染成【精简参数块】供一把出 prompt 注入。
 
 **自包含**：运行期只读本地文件，**不依赖任何其他项目**（不起 hcTools、不拉端点）。
-产物由 `tools/build_catalog.py` 离线编译自 hcSlime/hcTools 的 schema.json。
+每个域一份 schema，各自单独维护；`HC_DOMAINS` 决定这次加载哪几个域。
 
 为什么需要精简
 --------------
@@ -25,7 +25,8 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import config, device_schema
+from . import config
+from . import domains
 
 logger = logging.getLogger("hcOneshot.catalog")
 
@@ -50,19 +51,31 @@ _CATALOG: list[dict[str, Any]] | None = None   # None=未拉取；[]=拉取失�
 _TS: float = 0.0
 
 
-def _load_file(path: Path) -> list[dict[str, Any]]:
+def _load_domain_file(path: Path, domain: str) -> list[dict[str, Any]]:
+    """读一个域的 catalog.json（{"domain":..,"tools":[..]} 或裸数组）。
+
+    缺 id/tool/domain 的行丢弃：render_oneshot_block/domain_of_tool 以 domain 分组与判重，
+    带上无域行会在渲染时 KeyError → 500（schema 变动即触发）。
+    域字段与目录名不一致的也丢弃 —— 一个文件只描述自己那个域。
+    """
     if not path.exists():
-        logger.warning("目录文件不存在：%s（先跑 tools/build_catalog.py 生成）", path)
+        logger.warning("域目录缺失：%s（每个启用域都应有 domains/<域>/catalog.json）", path)
         return []
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         tools = data.get("tools") if isinstance(data, dict) else data
-        # 缺 id/tool/domain 的行丢弃：render_oneshot_block/domain_of_tool 以 domain 分组与判重，
-        # 带上无域行会在渲染时 KeyError → 500（schema 变动即触发）。
-        return [t for t in (tools or [])
-                if isinstance(t, dict) and t.get("id") and t.get("tool") and t.get("domain")]
+        out = []
+        for t in tools or []:
+            if not (isinstance(t, dict) and t.get("id") and t.get("tool") and t.get("domain")):
+                continue
+            if t["domain"] != domain:
+                logger.warning("域目录 %s 里出现别的域的工具 %s（domain=%s），已忽略",
+                               path.name, t.get("id"), t.get("domain"))
+                continue
+            out.append(t)
+        return out
     except Exception as exc:  # noqa: BLE001
-        logger.warning("目录文件读取失败 %s：%s", path, exc)
+        logger.warning("域目录读取失败 %s：%s", path, exc)
         return []
 
 
@@ -75,14 +88,22 @@ def _stale() -> bool:
 
 
 def _load(force: bool = False) -> list[dict[str, Any]]:
+    """加载 HC_DOMAINS 指定的各域工具（按域名排序拼接）。"""
     global _CATALOG, _TS
     if not force and not _stale():
         return _CATALOG
     with _LOCK:
         if not force and not _stale():
             return _CATALOG
-        _CATALOG = _load_file(Path(config.get_settings().catalog_file))
+        items: list[dict[str, Any]] = []
+        for dom in domains.enabled_domains():
+            p = domains.data_path(dom, "catalog.json")
+            if p is not None:
+                items.extend(_load_domain_file(p, dom))
+        _CATALOG = items
         _TS = time.time()
+        if not items:
+            logger.warning("启用域（%s）里没有任何工具，目录块为空", ",".join(domains.enabled_domains()))
         return _CATALOG
 
 
@@ -107,14 +128,6 @@ def param_names_for(domain: str, tool: str) -> set[str]:
     return set()
 
 
-def llm_param_names_for(domain: str, tool: str) -> set[str]:
-    """LLM 看到的参数名：开启虚拟 schema 时设备工具为 action/target/value/time，否则同 param_names_for。"""
-    if (domain == "device" and config.get_settings().device_virtual
-            and device_schema.is_virtual_tool(tool) and tool not in device_schema.PASSTHROUGH):
-        return set(device_schema.VIRTUAL_PARAM_NAMES)
-    return param_names_for(domain, tool)
-
-
 def domain_of_tool(tool: str) -> str:
     """由工具名反推唯一域；跨域重名（如 fan_knowledge_agent）或未知则返回 ""。
 
@@ -125,15 +138,6 @@ def domain_of_tool(tool: str) -> str:
         return ""
     doms = {t["domain"] for t in _load() if t.get("tool") == tool}
     return next(iter(doms)) if len(doms) == 1 else ""
-
-
-def save_catalog_file(path: Path | None = None) -> Path:
-    """把当前内存目录落盘（训练数据对齐/手工维护用；常规编译见 tools/build_catalog.py）。"""
-    settings = config.get_settings()
-    path = path or Path(settings.catalog_file)
-    data = {"tools": _load(force=True)}
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    return path
 
 
 # ---------------------------------------------------------------------------
@@ -229,10 +233,6 @@ def _param_line(schema: dict[str, Any], drop: frozenset[str] = SYSTEM_FILLED_PAR
     required = [_brief_param(k, v, defs, True) for k, v in props.items() if k in req_set]
     optional = [_brief_param(k, v, defs, False) for k, v in props.items() if k not in req_set]
     return " ".join(required), " ".join(optional), ""
-
-
-def _squeeze(text: str, limit: int) -> str:
-    return " ".join((text or "").replace("\\n", " ").split())[:limit]
 
 
 # 选工具需要的只是「这个工具做什么」；hcTools 的 brief 后半句常是「不适用场景/提参约束」
@@ -340,109 +340,6 @@ def _ref(seen: Seen | None, owner: str, key: str) -> str:
     return ""
 
 
-def _query_doc(defs: dict[str, Any], seen: Seen | None = None, owner: str = "") -> list[str]:
-    """检索树参数 query 的完整说明：节点形态 + 各类叶子条件规则 + 全部可用 field 及其说明。
-
-    seen 非空（精简版）时：条件总述、单个字段说明与先前工具逐字相同的，改写为「同 <工具id>」。
-    """
-    conds = [k for k in defs if k.endswith("FieldCondition")]
-    if not conds:
-        return []
-    lines = ['· query：检索树。布尔节点 {"and":[…]} / {"or":[…]} / {"not":[…]} 可任意嵌套；'
-             '叶子为下列条件之一（field 只能取列出的字段名）。']
-    for k in sorted(conds, key=lambda x: list(_COND_LABEL).index(x) if x in _COND_LABEL else 99):
-        node = defs[k] if isinstance(defs[k], dict) else {}
-        label = _COND_LABEL.get(k, k)
-        shape = {"精确": '{"field","value"} 或 {"field","values":[…],"operator":"and|or"}',
-                 "状态": '{"field","value"}', "范围": '{"field","from","to"}',
-                 "媒资": '{"field","value"}'}.get(label, "")
-        lines.append(f"  [{label}条件 {shape}]")
-        cdesc = _clean(node.get("description") or "")
-        first = _ref(seen, owner, "cond\x00" + "\n".join(cdesc)) if cdesc else ""
-        if first:
-            lines.append(f"    （本条件说明同 {first}）")
-        else:
-            lines += [f"    {ln}" for ln in cdesc]
-        for name, desc in _field_options(node):
-            d = _clean(desc)
-            first = _ref(seen, owner, f"field\x00{name}\x00" + "\n".join(d)) if d else ""
-            if first:
-                lines.append(f"    - {name}：同 {first}")
-                continue
-            lines.append(f"    - {name}：{d[0]}" if d else f"    - {name}")
-            lines += [f"      {ln}" for ln in d[1:]]
-    return lines
-
-
-def _param_docs(schema: dict[str, Any], drop: frozenset[str],
-                seen: Seen | None = None, owner: str = "") -> list[str]:
-    """逐参数说明（原文全量）：取值范围/枚举/格式/归一化规则都在这里，如
-    common_control.object 的候选对象（「输入法设置」等中文原词）、history 的时间格式。
-    seen 非空（精简版）时：与先前工具同名且逐字相同的参数说明改写为「同 <工具id>」。"""
-    props, defs = _schema_parts(schema)
-    lines: list[str] = []
-    for k, v in props.items():
-        if k in drop or k == "required" or not isinstance(v, dict):
-            continue
-        node = _unwrap(v, defs)
-        if k == "query" and _query_doc(defs):
-            lines += _query_doc(defs, seen, owner)
-            continue
-        d = _clean(node.get("description") or v.get("description") or "")
-        if not d:
-            continue
-        first = _ref(seen, owner, f"param\x00{k}\x00" + "\n".join(d))
-        if first:
-            lines.append(f"· {k}：同 {first}")
-            continue
-        lines.append(f"· {k}：{d[0]}")
-        lines += [f"  {ln}" for ln in d[1:]]
-    return lines
-
-
-def _desc_lines(t: dict[str, Any], seen: Seen | None) -> list[str]:
-    """工具描述行；精简版下与先前工具逐字相同的【续行】（首行是工具自身用途，恒保留）改写为引用。"""
-    desc = _desc_of(t)
-    if seen is None or len(desc) < 2:
-        return desc
-    out = desc[:1]
-    for ln in desc[1:]:
-        first = _ref(seen, t["id"], "desc\x00" + ln) if len(ln) >= 30 else ""
-        out.append(f"{ln.split('：', 1)[0]}：同 {first} 的这一条" if first and "：" in ln[:12]
-                   else (f"（此条说明同 {first}）" if first else ln))
-    return out
-
-
-def render_tool_block(t: dict[str, Any], seen: Seen | None = None) -> str:
-    """单工具的 prompt 段：id — 完整描述 / 必填 / 可选 / 逐参数说明（均不截断）。
-
-    seen 为精简版的去重登记表（render_oneshot_block 传入）；None=完整版。
-    """
-    schema = t.get("parameters") or {}
-    drop = system_filled(t.get("tool", ""))
-    req, opt, empty = _param_line(schema, drop)
-    desc = _desc_lines(t, seen)
-    lines = [f"- {t['id']}：{desc[0] if desc else ''}"]
-    lines += [f"    {ln}" for ln in desc[1:]]
-    if empty == "无参数":
-        lines.append("    参数: （本工具无需参数）")
-    else:
-        if req:
-            lines.append(f"    必填: {req}")
-        if opt:
-            lines.append(f"    可选: {opt}")
-        lines += [f"    {ln}" for ln in _param_docs(schema, drop, seen, t["id"])]
-    return "\n".join(lines)
-
-
-# ---------------------------------------------------------------------------
-# 极简版（HC_CATALOG_COMPACT=2）：每个工具 = 用途句 + 边界句 + 签名 + 字段名及其短标签/枚举/格式。
-# 只按【整句】取舍（以「。」切句），绝不在句中截断；去掉的是例句、辨析长段、后端实现细节。
-# ---------------------------------------------------------------------------
-_KEEP_SENT = re.compile(r"枚举|可选值|可选范围|格式为|格式化取值|yyyy|固定候选，共|\"0\"=|1=未开始")
-_BOUNDARY = re.compile(r"^(不适用场景|禁用场景|边界与禁用场景|工具边界|关联工具|单场 vs)")
-
-
 def _sents(text: str) -> list[str]:
     out = []
     for seg in re.split(r"(?<=。)", text):
@@ -452,153 +349,11 @@ def _sents(text: str) -> list[str]:
     return out
 
 
-def _min_desc(lines: list[str]) -> list[str]:
-    """用途：首行的第 1 整句（过短则续第 2 句）；另保留「不适用/禁用/工具边界」整行（选工具的关键）。"""
-    if not lines:
-        return []
-    ss = _sents(lines[0])
-    head = ss[0] if ss else lines[0]
-    if len(re.sub(r"（[^）]*）|\([^)]*\)", "", head)) < 20 and len(ss) > 1:
-        head += ss[1]
-    out = [head]
-    rest = lines[1:] + ["".join(ss[1:])]
-    for ln in rest:
-        for sent in _sents(ln) if not _BOUNDARY.match(ln) else [ln]:
-            if _BOUNDARY.match(sent) or "工具边界" in sent[:6]:
-                out.append(sent)
-    # 首行里内嵌的「工具边界：…」整句
-    for sent in ss[1:]:
-        if sent.startswith("工具边界"):
-            out.append(sent)
-    return list(dict.fromkeys(out))
-
-
-def _min_label(desc: str) -> str:
-    """字段/参数短说明：第 1 整句 + 含枚举/可选值/格式的整句。"""
-    ss = _sents(" ".join(_clean(desc)))
-    if not ss:
-        return ""
-    keep = [ss[0]] + [x for x in ss[1:] if _KEEP_SENT.search(x)]
-    return "".join(dict.fromkeys(keep))
-
-
-def _min_query_doc(defs: dict[str, Any]) -> list[str]:
-    conds = [k for k in defs if k.endswith("FieldCondition")]
-    if not conds:
-        return []
-    lines = ['· query：检索树，布尔节点 {"and"|"or"|"not":[…]} 可嵌套；叶子 field 只能取下列字段。']
-    for k in sorted(conds, key=lambda x: list(_COND_LABEL).index(x) if x in _COND_LABEL else 99):
-        node = defs[k] if isinstance(defs[k], dict) else {}
-        label = _COND_LABEL.get(k, k)
-        shape = {"精确": '{"field","value"} 或 {"field","values":[…],"operator":"and|or"}',
-                 "状态": '{"field","value"}', "范围": '{"field","from","to"}',
-                 "媒资": '{"field","value"}'}.get(label, "")
-        items = []
-        for name, desc in _field_options(node):
-            lb = _min_label(desc)
-            items.append(f"{name}（{lb.rstrip('。')}）" if lb else name)
-        if label == "范围":                              # 范围条件的格式要点在条件总述里
-            fmt = [x for x in _sents(" ".join(_clean(node.get("description") or "")))
-                   if re.search(r"格式|yyyy|\"\*\"", x)][:2]
-            lines.append(f"  [{label} {shape}] " + "；".join(items) + ("  " + "".join(fmt) if fmt else ""))
-        else:
-            lines.append(f"  [{label} {shape}] " + "；".join(items))
-    return lines
-
-
-def render_tool_block_min(t: dict[str, Any], seen: Seen | None = None) -> str:
-    schema = t.get("parameters") or {}
-    drop = system_filled(t.get("tool", ""))
-    req, opt, empty = _param_line(schema, drop)
-    desc = _min_desc(_desc_of(t))
-    lines = [f"- {t['id']}：{desc[0] if desc else ''}"] + [f"    {ln}" for ln in desc[1:]]
-    if empty == "无参数":
-        lines.append("    参数: （本工具无需参数）")
-        return "\n".join(lines)
-    if req:
-        lines.append(f"    必填: {req}")
-    if opt:
-        lines.append(f"    可选: {opt}")
-    props, defs = _schema_parts(schema)
-    for k, v in props.items():
-        if k in drop or k == "required" or not isinstance(v, dict):
-            continue
-        if k == "query" and _min_query_doc(defs):
-            body = _min_query_doc(defs)
-            first = _ref(seen, t["id"], "minq\x00" + "\n".join(body))
-            lines.append(f"    · query：同 {first}" if first else "\n".join(f"    {ln}" for ln in body))
-            continue
-        lb = _min_label(_unwrap(v, defs).get("description") or v.get("description") or "")
-        if not lb or "当前工具不使用" in lb:
-            continue
-        first = _ref(seen, t["id"], f"minp\x00{k}\x00{lb}")
-        lines.append(f"    · {k}：同 {first}" if first else f"    · {k}：{lb}")
-    return "\n".join(lines)
-
-
-# ---------------------------------------------------------------------------
-# 超简版（HC_CATALOG_COMPACT=3）：一行签名 + 用途首句 + 只保留「模型猜不到的」枚举/候选清单。
-# 去掉工具边界句、字段辨析与例句（这部分改由 few-shot 示例提供）；仍按整句取舍，不截断。
-# ---------------------------------------------------------------------------
-_ENUM_SENT = re.compile(r"枚举|可选值|可选范围|\"0\"=|1=未开始")
-_TIME_FORMATS = ("【时间格式】release_time / rate 等日期范围用 yyyyMMdd；sport_time 用 yyyyMMdd，"
-                 "sport_time_range 用 \"yyyyMMdd HH:mm:ss\"；各 history 工具的 time 用 "
-                 "\"yyyy-MM-dd HH:mm:ss TO yyyy-MM-dd HH:mm:ss\"；范围条件开放端填 \"*\"。")
-
-
-def _is_list_sent(x: str) -> bool:
-    """候选清单句：含 ≥4 个「、」或「/」或「；」分隔项（如 device 的「控制对象，如主页、设置、…」）。"""
-    return max(x.count("、"), x.count("/"), x.count("；")) >= 4
-
-
-def _enum_part(desc: str, lists: bool = False) -> str:
-    """只取含枚举/可选值的整句；lists=True 时另取候选清单句。无则空串。"""
-    return "".join(x for x in _sents(" ".join(_clean(desc)))
-                   if _ENUM_SENT.search(x) or (lists and _is_list_sent(x)))
-
-
 def _purpose(t: dict[str, Any]) -> str:
     d = _desc_of(t)
     ss = _sents(d[0]) if d else []
     head = ss[0] if ss else ""
     return re.sub(r"[（(]" + re.escape(t.get("tool", "")) + r"[）)]", "", head)   # 去掉与 id 重复的工具名括号
-
-
-def render_tool_block_l3(t: dict[str, Any], seen: Seen | None = None) -> str:
-    schema = t.get("parameters") or {}
-    drop = system_filled(t.get("tool", ""))
-    req, opt, empty = _param_line(schema, drop)
-    sig = "无参数" if empty == "无参数" else "；".join(x for x in (f"必填 {req}" if req else "",
-                                                                f"可选 {opt}" if opt else "") if x)
-    lines = [f"- {t['id']}：{_purpose(t)}【{sig}】"]
-    if empty == "无参数":
-        return "\n".join(lines)
-    props, defs = _schema_parts(schema)
-    for k, v in props.items():
-        if k in drop or k == "required" or not isinstance(v, dict):
-            continue
-        if k == "query":
-            conds = [c for c in defs if c.endswith("FieldCondition")]
-            if not conds:
-                continue
-            parts = []
-            for c in sorted(conds, key=lambda x: list(_COND_LABEL).index(x) if x in _COND_LABEL else 99):
-                for name, desc in _field_options(defs[c] if isinstance(defs[c], dict) else {}):
-                    e = _enum_part(desc)
-                    parts.append(f"{name}（{e.rstrip('。')}）" if e else name)
-            body = "query 字段：" + "，".join(parts)
-            first = _ref(seen, t["id"], "l3q\x00" + body)
-            lines.append(f"    query 字段同 {first}" if first else f"    {body}")
-            continue
-        node = _unwrap(v, defs)
-        if node.get("enum"):                       # 枚举已在签名 name[a|b|…] 里，不再重复
-            continue
-        e = _enum_part(node.get("description") or v.get("description") or "", lists=True)
-        if not e:
-            continue
-        first = _ref(seen, t["id"], f"l3p\x00{k}\x00{e}")
-        lines.append(f"    {k}：同 {first}" if first else f"    {k}：{e}")
-    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -642,9 +397,9 @@ _PURPOSE: dict[str, str] = {
     "music:music_ksong_search": "K歌/唱歌/找伴奏",
     "music:music_song_qqmusic_search": "明确指定在 QQ 音乐里搜歌",
     "music:music_song_recommend": "随心听/随便听（无目标个性化播歌）",
-    "music:music_song_history": "音乐播放历史/最近播放",
+    "music:music_song_history": "音乐播放历史/最近播放（起播历史=play，打开/查看历史页=open）",
     "music:tvchannel_music_search": "在某个电视频道/电视台上放音乐",
-    "music:music_song_favorite_search": "播放我收藏的歌曲/歌单/专辑",
+    "music:music_song_favorite_search": "我收藏的歌曲/歌单/专辑（起播收藏=play，打开/查看收藏页=open）",
     "music:fan_knowledge_agent": "音乐知识问答（歌手、歌曲属性）",
     "sports:sports_match_search": "体育赛程/对阵/比赛查询与直播跳转",
     "sports:sports_vod_search": "体育视频：录像、回放、集锦、精华、纪录片",
@@ -702,39 +457,23 @@ def render_tool_block_l4(t: dict[str, Any], seen: Seen | None = None) -> str:
     return "\n".join(lines)
 
 
-def render_oneshot_block(compact: bool | int | None = None) -> str:
+def render_oneshot_block() -> str:
     """按域分组渲染全部工具（一把出 prompt 的目录段）。空目录返回空串。
 
-    compact（None 时取配置 HC_CATALOG_COMPACT，默认 0）：
-      0 完整版：描述与参数/字段说明原文全量；
-      1 精简版：同完整版，但逐字重复的说明改写为「同 <首次出现的工具id>」（信息不丢）；
-      2 极简版：每个工具只留用途句、边界句、签名、字段名及短标签/枚举/格式（按整句取舍，不截断）；
-      3 超简版：一行签名 + 用途首句 + 枚举/候选清单 + 统一时间格式行（边界/辨析交给 few-shot）；
-      4 工具索引版：每工具一行 id|签名|人工用途短句 + query 字段名，外加参数语法/时间格式头
-        （候选值与字段说明全部交给动态层，单用会掉点，配合 few-shot / 工具 RAG 使用）。
+    工具索引版：参数语法/时间格式头 + 每工具一行 id|签名|人工用途短句 + query 字段名
+    （候选值与字段说明交给动态层 few-shot / 规则 / 实体块）。
     """
-    level = int(config.get_settings().catalog_compact if compact is None else compact)
     items = _load()
     if not items:
         return ""
     by_domain: dict[str, list[dict[str, Any]]] = {}
     for t in items:
         by_domain.setdefault(t["domain"], []).append(t)
-    seen: Seen | None = {} if level >= 1 else None
-    render = {2: render_tool_block_min, 3: render_tool_block_l3,
-              4: render_tool_block_l4}.get(min(level, 4), render_tool_block)
-    lines: list[str] = [_INDEX_HEAD] if level >= 4 else ([_TIME_FORMATS] if level == 3 else [])
-    virtual = config.get_settings().device_virtual
+    seen: Seen = {}
+    lines: list[str] = [_INDEX_HEAD]
     for dom in sorted(by_domain):
         lines.append(f"【{dom}】")
-        if dom == "device" and virtual:
-            # 虚拟 schema：设备工具展示 action/target/value/time；透传类（问题处理、知识问答）照旧
-            have = [t["tool"] for t in by_domain[dom]]
-            lines.append(device_schema.render_block(have))
-            lines.extend(render(t, seen) for t in by_domain[dom] if t["tool"] in device_schema.PASSTHROUGH)
-            continue
-        for t in by_domain[dom]:
-            lines.append(render(t, seen))
+        lines.extend(render_tool_block_l4(t, seen) for t in by_domain[dom])
     return "\n".join(lines)
 
 

@@ -7,9 +7,6 @@
 """
 from __future__ import annotations
 
-from . import device_schema
-from .config import get_settings
-
 # 基础 prompt：任务 + 输出契约 + 域判别 + 规则。参数块与锚例在 build_oneshot_prompt 里追加。
 ONESHOT_PROMPT = """你是电视语音助手。读用户请求，**一次性**给出执行计划：拆句、改写、定域、选工具、填参数。
 
@@ -92,11 +89,10 @@ _ANCHORS = """
 """
 
 
-def build_oneshot_prompt(catalog_block: str = "", slot_block: str = "") -> str:
+def build_oneshot_prompt(catalog_block: str = "") -> str:
     """一把出 system prompt：目录块非空时注入工具+参数目录，并追加锚例。
 
-    slot_block（槽值检索补充块，随 query 变化）**只能追加在最末尾**：其前的
-    prompt+目录+锚例对所有请求逐字节相同，才能复用 KV cache 前缀。
+    随 query 变化的块（few-shot / 实体）由调用方追加在最末尾，保证前缀逐字节相同以复用 KV cache。
     """
     base = ONESHOT_PROMPT
     if catalog_block:
@@ -105,11 +101,7 @@ def build_oneshot_prompt(catalog_block: str = "", slot_block: str = "") -> str:
         # 目录为空（hcTools 未起/拉取失败）：仍可拆句定域，工具与参数留空由下游兜底。
         base = base.replace("【工具与参数目录】\n__TOOLS__\n",
                             "【工具与参数目录】（当前不可用：只填 q 与 d，tool/params 留空）\n")
-    anchors = _ANCHORS
-    if get_settings().device_virtual:                 # 设备锚例换成虚拟写法（LLM 只感知虚拟 schema）
-        for old, new in device_schema.ANCHOR_REWRITES:
-            anchors = anchors.replace(old, new)
-    return base + anchors + (slot_block or "")
+    return base + _ANCHORS
 
 
 # T1 续跑：把【待执行意图】用上一步真实结果改写成自包含 query，并**同时**给出 tool+params。

@@ -200,14 +200,50 @@ def _plan_steps_dedup(plans: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def _align_tool_names(tools: list[dict[str, Any]], plans: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _tool_error_of(app: Any) -> str:
+    """工具返回体里的业务报错（空串=正常）。两种形态：
+    - 接口拒收：{"code":"10003","message":"series 必须与 title 位于同一 AND 组"}（code 非 0/200）；
+    - 转慢兜底：{"code":"200","data":{"turnSlow":true,"reason":"NO_SLOT_MAPPING_VALUE"}}，
+      这类不发 TOOL 帧，只出现在 debug trace 的 tool.<name>.response 里，引擎随后换 fuzzy 兜底。"""
+    if not isinstance(app, dict):
+        return ""
+    code = str(app.get("code") if app.get("code") is not None else "").strip()
+    if code and code not in ("0", "200"):
+        return f"{code}: {app.get('message') or ''}".strip()
+    d = app.get("data")
+    if isinstance(d, dict) and d.get("turnSlow"):
+        return f"turnSlow: {d.get('reason') or ''}".strip()
+    return ""
+
+
+def _tool_traces(traces: list[dict[str, Any]]) -> list[tuple[str, dict[str, Any]]]:
+    """debug trace 中按执行顺序的 (工具名, 解析后的 response)。phase 形如 tool.vod_search_all。"""
+    out: list[tuple[str, dict[str, Any]]] = []
+    for t in traces:
+        phase = str(t.get("phase") or "")
+        if not phase.startswith("tool."):
+            continue
+        resp = t.get("response")
+        try:
+            obj = json.loads(resp) if isinstance(resp, str) else resp
+        except (ValueError, TypeError):
+            obj = None
+        out.append((phase[len("tool."):], obj if isinstance(obj, dict) else {}))
+    return out
+
+
+def _align_tool_names(tools: list[dict[str, Any]], plans: list[dict[str, Any]],
+                      tool_traces: list[tuple[str, dict[str, Any]]] | None = None) -> list[dict[str, Any]]:
     """以计划序列为准(慢端规划, 真工具名 vod_search 数据集命名)。
 
-    每个 plan step 生成一条展示记录, 再从 TOOL 帧里按顺序就近补 tts与候选结果。
+    每个 plan step 生成一条展示记录。结果/报错优先按工具名从 debug trace 的 tool.<name> 取
+    （每步一条，含不发 TOOL 帧的 turnSlow 步）；无 trace 时退回按顺序配 TOOL 帧。
+    按序配帧在有 turnSlow 时会错位：转慢的那步没有 TOOL 帧，后一步的结果会被配到它头上。
     """
     plan = _plan_steps_dedup(plans)
     if not plan:
         return tools
+    traces = list(tool_traces or [])
     used: set[int] = set()
     out: list[dict[str, Any]] = []
     for idx, s in enumerate(plan, 1):
@@ -218,14 +254,21 @@ def _align_tool_names(tools: list[dict[str, Any]], plans: list[dict[str, Any]]) 
             "tts": "",
             "candidates": [],
         }
-        i = idx - 1
-        if i < len(tools):
-            t = tools[i]
-            used.add(i)
-            if t.get("tts"):
-                rec["tts"] = t.get("tts")
-            if t.get("candidates"):
-                rec["candidates"] = t.get("candidates")
+        j = next((k for k, (name, _) in enumerate(traces)
+                  if k not in used and name == s["tool"]), None)
+        if j is not None:
+            used.add(j)
+            t = _summarize_tool_frame({"application_data": traces[j][1]})
+        elif not traces and idx - 1 < len(tools):
+            t = tools[idx - 1]
+        else:
+            t = {}
+        if t.get("tts"):
+            rec["tts"] = t.get("tts")
+        if t.get("candidates"):
+            rec["candidates"] = t.get("candidates")
+        if t.get("error"):
+            rec["error"] = t.get("error")
         out.append(rec)
     return out
 
@@ -257,11 +300,13 @@ def _summarize_tool_frame(data: dict[str, Any]) -> dict[str, Any]:
         vague = td.get("vagueTtsContent") or ""
         show = td.get("data").get("showText") if isinstance(td.get("data"), dict) else ""
         tts = (vague or show or "")[:120]
+    err = _tool_error_of(app)
     return {
         "tool": intent,
         "params": params,
         "tts": tts,
         "candidates": candidates,
+        "error": err,
     }
 
 
@@ -406,6 +451,7 @@ def _run_runtime(retext: str, *, feature_code: str, device_id: int,
     plans: list[dict[str, Any]] = []
     texts: list[str] = []
     timings: dict[str, Any] = {"firstPackageCostMs": None, "traces": []}
+    raw_traces: list[dict[str, Any]] = []     # 保留 response，供按工具名取结果/报错
     stop = False
     for frame in frames:
         msg_type = (frame.get("header") or {}).get("messageType", "TEXT")
@@ -422,6 +468,7 @@ def _run_runtime(retext: str, *, feature_code: str, device_id: int,
             for trace in dbg.get("traces") or []:
                 if isinstance(trace, dict):
                     timings["traces"].append(_trace_timing(trace))
+                    raw_traces.append(trace)
                 d = _summarize_debug_trace(trace)
                 if d:
                     plans.append(d)
@@ -435,7 +482,7 @@ def _run_runtime(retext: str, *, feature_code: str, device_id: int,
         header = frame.get("header") or {}
         if header.get("status") == 2:
             stop = True
-    tools = _align_tool_names(tools, plans)
+    tools = _align_tool_names(tools, plans, _tool_traces(raw_traces))
     return {"tools": tools, "plans": plans, "texts": texts, "stop": stop,
             "timings": timings}
 
@@ -506,6 +553,8 @@ def _show_result(result: dict[str, Any]) -> None:
             print(f"           retext: {retext}")
         if params:
             print(f"           params: {json.dumps(params, ensure_ascii=False)[:300]}")
+        if t.get("error"):
+            print(f"           ERROR: {t['error']}")
         if t.get("tts"):
             print(f"           tts: {t['tts']!r}")
         for j, item in enumerate(t.get("candidates") or [], 1):
@@ -606,15 +655,19 @@ def _batch_run_one(i: int, row: dict[str, str], *, qcol: str, feature_code: str,
                            slow_agent_url=slow_agent_url)
         tools = [t.get("tool") for t in (res.get("tools") or [])]
         params = [t.get("params") for t in (res.get("tools") or [])]
+        # 工具报错按步拼接（"step:工具 code: message"），无报错的步不写
+        tool_errs = [f"{k}:{t.get('tool')} {t['error']}"
+                     for k, t in enumerate(res.get("tools") or [], 1) if t.get("error")]
         dom = _batch_tool_to_domain(tools[0] if tools else "")
         return {"i": i, "row": row, "tools": tools, "domain0": dom,
-                "params": params, "err": ""}
+                "params": params, "err": "", "tool_err": " || ".join(tool_errs)}
     except Exception as exc:  # noqa: BLE001
         return {"i": i, "row": row, "tools": [], "domain0": "(ERR)",
-                "params": [], "err": f"{type(exc).__name__}: {exc}"}
+                "params": [], "err": f"{type(exc).__name__}: {exc}", "tool_err": ""}
 
 
-BATCH_RESULT_COLS = ["序号", "首工具域", "工具链", "参数", "err"]   # 追加在输入列之后
+# 追加在输入列之后；「工具报错」= 工具返回的业务错误码（如 10003 接口拒收），与运行异常 err 区分
+BATCH_RESULT_COLS = ["序号", "首工具域", "工具链", "参数", "err", "工具报错"]
 
 
 def _existing_done_indexes(csv_out: str) -> set[int]:
@@ -650,7 +703,7 @@ def _write_result_row(writer, o: dict[str, Any], fieldnames: list[str]) -> None:
         + [o["i"], o["domain0"],
            " | ".join(str(t) for t in (o.get("tools") or [])),
            json.dumps(o.get("params"), ensure_ascii=False) if o.get("params") else "",
-           o.get("err", "")])
+           o.get("err", ""), o.get("tool_err", "")])
 
 
 def run_batch(csv_in: str, csv_out: str, *, feature_code: str, random_each: bool,
@@ -714,6 +767,8 @@ def run_batch(csv_in: str, csv_out: str, *, feature_code: str, random_each: bool
                     dist[o["domain0"]] += 1
                     t0n = o["tools"][0] if o["tools"] else "(空)"
                     print(f"[{o['i']:>3}] {o['domain0']:<12s} {t0n or '(空)':<24s} {o['row'].get(qcol, '')}")
+                    if o.get("tool_err"):
+                        print(f"      工具报错: {o['tool_err']}")
                 if done % 30 == 0:
                     print(f"    ... {done}/{len(rows)}  ({time.time()-t0:.0f}s)", flush=True)
 
@@ -791,7 +846,7 @@ def main() -> int:
             return 2
         # device 语义：
         #   --device-random-all → 每条用不同随机 id(random_each=True)
-        #   --device-random     → 全体共用同一随机 id(device_id 已在上方算好)
+        #   其他               → 全体共用同一 id(--device-id 指定，或未传时随机，已在上方算好)
         #   --device-id / 默认   → 全体共用固定 id
         failed: list[str] = []
         for n, csv_in in enumerate(csv_ins, 1):

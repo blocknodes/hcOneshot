@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import re
 
+from .single_rules import music_action
+
 CN_NUM = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 MEDIA = {"music_song_search", "music_song_recommend", "music_ksong_search", "educ_search_all", "audio_search",
          "music_song_qqmusic_search", "music_song_mv_search", "music_song_favorite_search", "music_song_history",
@@ -138,11 +140,16 @@ _VERSION_FIX = {"dj": "dj版", "DJ": "dj版", "dj版": "dj版", "DJ版": "dj版"
                 "live": "live版", "Live版": "live版", "LIVE版": "live版", "免费": "免费版"}
 
 
-def normalize_params(tool: str, params):
-    """枚举/重复值归一（不改结构）：music_* 的 version 大小写与 tag→version（dj/免费）、数组去重。"""
+def normalize_params(tool: str, params, query: str = ""):
+    """枚举/重复值归一（不改结构）：music_* 的 version 大小写与 tag→version（dj/免费）、数组去重；
+    music_song_history / music_song_favorite_search 缺 action（或取值不在 open|play）时按 query 补。"""
+    if isinstance(params, dict) and tool == "audio_history" and params.get("action") == "open":
+        return {**params, "action": "search"}          # audio_history 的 action 是 search|play，open 即「查看」
     if not isinstance(params, dict) or not tool.startswith("music_"):
         return params
     p = dict(params)
+    if tool in ("music_song_history", "music_song_favorite_search") and p.get("action") not in ("open", "play"):
+        p["action"] = music_action(query or p.get("retext") or "")
     for k, v in list(p.items()):
         if isinstance(v, list):
             seen = []
@@ -249,7 +256,8 @@ def postprocess(query: str, steps: list[dict], patch_only: bool = False) -> list
                 and not re.search(r"QQ|qq|酷狗|酷我", q):
             s.update(tool="audio_search", d="audio", params={"action": "play", "query": s.get("q") or q})
         elif t == "audio_history" and not kids:
-            s.update(tool="music_song_history", d="music", params={"retext": s.get("q") or q})
+            s.update(tool="music_song_history", d="music",
+                     params={"retext": s.get("q") or q, "action": music_action(s.get("q") or q)})
         elif t == "educ_search_all":
             title = _educ_title(s.get("params"))
             s.update(tool="music_song_search", d="music", params={"song": [title]} if title else {})

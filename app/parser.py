@@ -186,7 +186,7 @@ def parse_oneshot(text: str) -> tuple[list[OneIntent], str]:
         # 但实测模型会提到顶层；只认 params 会静默丢参。此处把「属于本工具参数名」
         # 的顶层键折回 params（内层已有同名者以 params 内为准，不覆盖）。
         if tool:
-            known = catalog.llm_param_names_for(dom, tool)
+            known = catalog.param_names_for(dom, tool)
             for k in list(item):
                 if k in known and k not in params and k not in _RESERVED_TOP:
                     params[k] = item[k]

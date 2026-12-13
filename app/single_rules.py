@@ -44,7 +44,13 @@ def _vod(query: str, tool: str, params: dict) -> tuple[str, dict]:
         # 点播须同时满足：有播放类动词，且（指名了片名 或 句子以「播放」起头）；否则只是检索
         has_verb = bool(_PLAY_VERB.search(query))
         has_title = _vod_params_has_title(params)
-        if not has_verb or not (has_title or query.startswith("播放")):
+        # 原口径：有播放动词且（有片名 或 以「播放」起头）才保留 play。
+        # 1202 补充（只加无歧义的）：句首 播/放/打开/收看（「放中央一台连续剧」「打开3d视频」）、
+        # 片名+第N集/分钟（「生万物第3集第10分钟」）也是点播。
+        # 「看/我想看 + 品类」金标 play/search 不一致（2:9），暂不改，保持原逻辑。
+        strong = bool(re.match(r"^(?:请|帮我|给我|麻烦)?(?:播放|播|放|打开|收看)(?!次|量)", query))
+        episode = has_title and bool(re.search(r"第.{1,4}[集期部]|分钟", query))
+        if not (strong or episode or (has_verb and (has_title or query.startswith("播放")))):
             params = {**params, "action": "search"}
     if tool == "vod_search_all" and "影片" in query and isinstance(params.get("query"), dict) \
             and "category" not in str(params["query"]):
@@ -73,7 +79,8 @@ def _day_range(now: datetime.datetime, days_ago: int) -> str:
 
 
 def _educ(query: str, tool: str, params: dict, now: datetime.datetime) -> tuple[str, dict]:
-    if tool in ("educ_search_all", "educ_fuzzy_search") and _EDUC_HIST.search(query):
+    if tool in ("educ_search_all", "educ_fuzzy_search") and _EDUC_HIST.search(query) \
+            and not re.search(r"没看过|未看过|小时候|叫什么|是哪|哪个|哪部", query):
         p: dict = {}
         if "前天" in query:
             p["time"] = _day_range(now, 2)
@@ -82,7 +89,7 @@ def _educ(query: str, tool: str, params: dict, now: datetime.datetime) -> tuple[
         return "educ_history", p
     if tool == "educ_search_all" and _EDUC_SIM.search(query):
         q = params.get("query")
-        if isinstance(q, dict) and "title" in str(q):
+        if isinstance(q, dict) and "title" in str(q) and not isinstance(q.get("and"), list):
             tool = "educ_relate_search"
     if tool == "educ_search_all":
         params = _educ_age(query, params)
@@ -124,13 +131,43 @@ _TOPLIST = re.compile(r"([\u4e00-\u9fa5A-Za-z0-9]{1,14}榜)")
 _SING = re.compile(r"^(?:我想|我要|想要|帮我|给我)?(?:唱|演唱|点唱|K歌)")
 
 
+# 音乐历史/收藏的 action（schema 均为 action[open|play] 必填，缺省时下游走打开列表兜底）
+# 判定：先把「播放历史/播放记录/听歌记录/听过的/播放过的」这类修饰名词去掉，再看剩下的动词：
+#   含打开/查看类动词且没有真正的起播动词 → open；只说「历史记录」→ open；其余（含无动词）→ play。
+_NOUN_PHRASE = re.compile(r"(?<=.)播放(?=历史|记录|列表)|听歌(?=历史|记录)|(?:听|播放|播|看)过的")
+_MUSIC_OPEN = re.compile(r"打开|查看|看看|看一下|显示|进入|(?:有|是)(?:哪些|什么)|(?:听|看|收藏)过?了?(?:什么|哪些)"
+                         r"|^(?:我的)?(?:音乐)?(?:历史|播放)?(?:记录|历史)$")
+_MUSIC_PLAY = re.compile(r"播放|播一|播收藏|(?<!声音)(?<!音量)放(?!到)|听(?!过|了)(?!.*(?:什么|哪些))|来一?首|来点|继续|接着|并播")
+# 「打开收藏/历史，播放第N首」：第 1 步只是打开列表，起播交给后面的 playback_control
+_OPEN_THEN_PICK = re.compile(r"(?:打开|查看|进入).{0,8}(?:收藏|历史|记录).{0,4}[，,]?.{0,4}(?:播放|放)第")
+
+
+def music_action(query: str) -> str:
+    """music_song_history / music_song_favorite_search 的 action（open|play）。"""
+    q = query or ""
+    if _OPEN_THEN_PICK.search(q):
+        return "open"
+    head = re.split(r"[，,。；;]|顺便|然后|再|并且|同时", q)[0]   # 多意图只看第一个子句
+    head = _NOUN_PHRASE.sub("", head)
+    if _MUSIC_OPEN.search(head) and not _MUSIC_PLAY.search(head):
+        return "open"
+    return "play"
+
+
+def _keep_action(tool: str, query: str, params: dict) -> dict:
+    act = params.get("action")
+    p = {k: v for k, v in params.items() if k == "retext"}
+    p["action"] = act if act in ("open", "play") else music_action(query)
+    return p
+
+
 def _music(query: str, tool: str, params: dict, domain: str = "") -> tuple[str, dict]:
     if tool == "vod_history" and (domain == "music" or re.search(r"听|歌|曲|音乐", query)):
         tool = "music_song_history"
-    if tool == "music_song_history":
-        return tool, {k: v for k, v in params.items() if k == "retext"}
+    if tool in ("music_song_history", "music_song_favorite_search"):
+        return tool, _keep_action(tool, query, params)
     if tool == "music_song_search" and "收藏" in query and not re.search(r"收藏的?(歌手|专辑)", query):
-        return "music_song_favorite_search", {k: v for k, v in params.items() if k == "retext"}
+        return "music_song_favorite_search", _keep_action("music_song_favorite_search", query, {})
     if tool == "music_song_search":
         if _SING.search(query):
             tool = "music_ksong_search"
@@ -150,7 +187,7 @@ def _music(query: str, tool: str, params: dict, domain: str = "") -> tuple[str, 
                 and "new" in str(params.get("sort")):
             params = {k: v for k, v in params.items() if k != "sort"}
             params["tag"] = ["新歌"]
-        if not [k for k in params if k != "retext"]:
+        if not [k for k in params if k != "retext"] and not re.search(r"适合.{1,12}(?:听|的)", query):
             tool = "music_song_recommend"
     return tool, params
 
@@ -171,6 +208,7 @@ def _sports(query: str, tool: str, params: dict) -> tuple[str, dict]:
 
 # ---------------- edu / audio 问答 ----------------
 _QA_EDU = re.compile(r"怎么办|怎么才能|怎么帮|该如何|如何|应该|几科|翻译成|哪些类型|从哪|为什么|吗[？?]?$|^总结|^翻译|翻译一下|区别|是什么意思")
+_SEARCHY = re.compile(r"课程?|教程|节目|视频|网课|有吗[？?]?$")   # 「有X课吗」「想找X课，有吗」是找内容（1202 走检索）
 _NOT_SEARCH = re.compile(r"播放|我要看|我想看|我想学|我要学|找|推荐|搜索|打开|有没有|帮我|给我|学习|课程|教程|视频|网课")
 _QA_AUDIO = re.compile(r"排行榜|哪些主播|哪个主播|主播有哪些|是哪个.*主讲|有没有讲|讲没讲|最犀利|最近更新了哪|是谁|是什么类型|讲了什么|讲的是什么|核心观点|主讲|吗[？?]?$")
 _AUDIO_PLAY = re.compile(r"播放|我要听|想听|来一|放一|给我放|打开")
@@ -179,10 +217,12 @@ _AUDIO_PLAY = re.compile(r"播放|我要听|想听|来一|放一|给我放|打�
 def _qa(query: str, domain: str, tool: str) -> str:
     if domain == "edu" or tool.startswith("edu_"):
         if tool in ("edu_fuzzy_search", "educ_fuzzy_search", "edu_search") and _QA_EDU.search(query) \
-                and not re.search(r"^(?:请|帮我|麻烦)?(?:播放|我要|我想|推荐|搜索|打开|给我|学习|找|有没有|看|学)", query):
+                and not re.search(r"^(?:请|帮我|麻烦)?(?:播放|我要|我想|推荐|搜索|打开|给我|学习|找|有没有|看|学)", query) \
+                and not (re.search(r"^有|想找|有吗", query) and _SEARCHY.search(query)):
             return "fan_knowledge_agent"
     if tool in ("audio_search", "vod_fuzzy_search", "edu_fuzzy_search") and _QA_AUDIO.search(query) \
-            and not _AUDIO_PLAY.search(query) and (domain in ("audio", "") or tool == "audio_search"):
+            and not _AUDIO_PLAY.search(query) and (domain in ("audio", "") or tool == "audio_search") \
+            and not re.search(r"^有没有讲.{1,12}的(?:节目|有声|书|音频)$", query):
         return "fan_knowledge_agent"
     return tool
 
