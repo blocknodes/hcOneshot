@@ -1098,7 +1098,7 @@ def main() -> int:
                         _fp2[0].params == {} and "messages" not in _blk2))
     results.append(case("目录块与 prompt 锚例均不含 retext",
                         "retext" not in _blk2
-                        and '"retext"' not in __import__("app.prompts", fromlist=["x"])._ANCHORS))
+                        and all('"retext"' not in t for _, t in __import__("app.prompts", fromlist=["x"])._ANCHORS)))
 
     # ---- after：仅执行顺序依赖（同批发出 + dependsOn），以及混合计划收口 ----
     _af, _ = parse_oneshot('[{"q":"播放《三体》","d":"audio","vt":"audio:audio_search","params":{"action":"play"}},'

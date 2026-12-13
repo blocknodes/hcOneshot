@@ -175,25 +175,6 @@ def normalize_params(tool: str, params, query: str = ""):
     return p
 
 
-def _educ_title(params) -> str:
-    """educ_search_all 的 query 树里取 title 叶子的值（educ→music 归一时当歌名）。"""
-    def walk(n):
-        if isinstance(n, dict):
-            if n.get("field") == "title" and n.get("value"):
-                return str(n["value"])
-            for v in n.values():
-                r = walk(v)
-                if r:
-                    return r
-        elif isinstance(n, list):
-            for v in n:
-                r = walk(v)
-                if r:
-                    return r
-        return ""
-    return walk(params or {})
-
-
 def _trim(query: str, steps: list[dict]) -> list[dict]:
     """模型已拆出 ≥3 步时，剔除不属于「内容 + 设备」口径的多余步：关机步、页面跳转步、被改口替换的前一步。
     只删不增、不改写、不重排；不足 3 步原样返回。"""
@@ -252,15 +233,13 @@ def postprocess(query: str, steps: list[dict], patch_only: bool = False) -> list
     # ---- 1 工具归一 ----
     for s in steps:
         t = s["tool"]
-        if t in ("educ_search_all", "music_song_search", "music_song_recommend", "music_ksong_search") and kids \
+        # educ_search_all 不在此改写：少儿域是独立域，模型选了它就以模型为准（"汪汪队/故事/绘本"都是少儿检索）。
+        if t in ("music_song_search", "music_song_recommend", "music_ksong_search") and kids \
                 and not re.search(r"QQ|qq|酷狗|酷我", q):
             s.update(tool="audio_search", d="audio", params={"action": "play", "query": s.get("q") or q})
         elif t == "audio_history" and not kids:
             s.update(tool="music_song_history", d="music",
                      params={"retext": s.get("q") or q, "action": music_action(s.get("q") or q)})
-        elif t == "educ_search_all":
-            title = _educ_title(s.get("params"))
-            s.update(tool="music_song_search", d="music", params={"song": [title]} if title else {})
         elif t == "music_ksong_search" and not re.search(r"K歌|k歌|卡拉|点歌|伴奏|麦克风", q):
             s.update(tool="music_song_search", d="music")
         if s["tool"] == "music_song_search" and (_generic_search(s) or _hallucinated_generic(s)):

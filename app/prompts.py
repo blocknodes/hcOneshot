@@ -20,9 +20,8 @@ ONESHOT_PROMPT = """你是电视语音助手。读用户请求，**一次性**�
 
 字段规则：
 - "q": 改写后【自包含、可直接执行】的一句话子请求；保留用户核心意图动词（"听"不可改成"播放"）。
-- "d": 域，取值之一：vod / children / education / music / audio / sports / device（只有这 7 个）；
-  无法归入任何域（通用知识问答/闲聊）时**不写 d**，由系统走通用兜底。
-- "vt": 选定的工具，**原样抄下方目录里的 `域:工具` id**（如 `vod:vod_search_all`），只能取目录列出的；
+__DOMAIN_FIELD__
+- "vt": 选定的工具，**原样抄下方目录里的 `域:工具` id**（如 `__VT_EXAMPLE__`），只能取目录列出的；
   拿不准就选该域最通用的检索工具。vt 的域须与 "d" 一致。
 - "params": 该工具的参数对象，**按下方目录给出的参数名与类型填**；只抽用户明确表达的信息，
   不臆造；用户没提的可选字段不要出现（不要填 null / 空串 / 空数组）。
@@ -32,15 +31,7 @@ ONESHOT_PROMPT = """你是电视语音助手。读用户请求，**一次性**�
 - 依赖条目：仅当该条要用【前一条】的结果（如"该导演的影片""第三个""第二部""评分最高的一部"）才用；
   "然后/接着/再"只表示先后，不是依赖。q 保留指代与要问的属性（如"第二部的导演是谁"），不要提前猜具体内容。
 
-【域判别——按内容本质选域，别只看"视频/播放"就归 vod】：
-- sports：比赛/赛事/锦标赛/决赛/预选赛/录像集锦/比分/赛程/球队排名/网球/跳水/格斗/足球/篮球/NBA/搏击。
-- children：面向孩子/儿童/宝宝/幼儿 的教学、启蒙、绘本、卡通、动漫、动画内容。
-- music：歌曲/歌手/歌词/点歌/K歌/歌单/音乐/MV（"XX的歌视频/MV"仍是 music）。
-- education：年级/科目(语文数学英语物理…)/教材/同步课/人教版/课程 等课堂教育。
-- audio：用户**主动要听**的听书/音频——"听/想听/请听/要听/听听 X"（书/评书/广播剧/有声小说/故事/章节），
-  以及 我听过的/收听记录/音频/有声书/广播剧/睡前听书。
-- vod：以上均不命中的人民影视剧/电影/电视剧/纪录片，或泛泛的"播放XX片"（只有"看/播放+视频"才归 vod）。
-- device：设备控制（音量/亮度/开关机/定时/模式…）。
+__DOMAIN_RULES__
 
 【拆单规则】：
 1. 每个 q 只属一个域；多个独立目标（"播放战狼2同时调大音量"）必须全部拆出，不准丢。
@@ -61,47 +52,147 @@ _TOOL_HEADER = """
 __TOOLS__
 """
 
-# 锚例：仅定格式。参数形态按目录里的参数名来填。
-_ANCHORS = """
-【锚例（仅定格式，内容不要照抄）】
-用户：2020年之后拍的电影
-[{"q":"搜索2020年之后上映的电影","d":"vod","vt":"vod:vod_search_all","params":{"action":"search","query":{"and":[{"field":"release_time","from":"20200101","to":"*"},{"field":"category","value":"电影"}]}}}]
 
-用户：播放战狼2，顺便把音量调到30
+# ---------------------------------------------------------------------------
+# 域判别：只列 HC_DOMAINS 启用的域（未启用域的判别规则会诱导模型产出目录外的 d/vt）。
+# 顺序固定为 _DOMAIN_RULES 的顺序（判别优先级），与 HC_DOMAINS 书写顺序无关 → 前缀稳定。
+# ---------------------------------------------------------------------------
+_DOMAIN_RULES: list[tuple[str, str]] = [
+    ("sports", "- sports：比赛/赛事/锦标赛/决赛/预选赛/录像集锦/比分/赛程/球队排名/网球/跳水/格斗/足球/篮球/NBA/搏击。"),
+    ("children", "- children：面向孩子/儿童/宝宝/幼儿 的教学、启蒙、绘本、卡通、动漫、动画内容。"),
+    ("music", '- music：歌曲/歌手/歌词/点歌/K歌/歌单/音乐/MV（"XX的歌视频/MV"仍是 music）。'),
+    ("education", "- education：年级/科目(语文数学英语物理…)/教材/同步课/人教版/课程 等课堂教育。"),
+    ("audio", '- audio：用户**主动要听**的听书/音频——"听/想听/请听/要听/听听 X"（书/评书/广播剧/有声小说/故事/章节），\n'
+              "  以及 我听过的/收听记录/音频/有声书/广播剧/睡前听书。"),
+    ("vod", '- vod：以上均不命中的人民影视剧/电影/电视剧/纪录片，或泛泛的"播放XX片"（只有"看/播放+视频"才归 vod）。'),
+    ("device", "- device：设备控制（音量/亮度/开关机/定时/模式…）。"),
+]
+
+# 未启用域的内容在兜底提示里的说法（只列未启用的，帮模型认出"这不是我的域"）
+_DOMAIN_HINT = {
+    "vod": "影视剧/电影/电视剧/纪录片", "children": "少儿动画/绘本/儿歌",
+    "education": "课堂教育/同步课", "music": "歌曲/歌手/MV", "audio": "听书/有声书/广播剧",
+    "sports": "体育赛事/比分/赛程", "device": "设备控制（音量/亮度/开关机）",
+}
+
+
+def _enabled(domains: tuple[str, ...] | None) -> list[str]:
+    if domains is None:
+        from .domains import enabled_domains
+        domains = enabled_domains()
+    return [d for d, _ in _DOMAIN_RULES if d in domains]
+
+
+def render_domain_field(domains: tuple[str, ...] | None = None) -> str:
+    """字段规则里的 "d" 一行：只列启用域（按 ALL_DOMAINS 顺序列出）。"""
+    from .domains import ALL_DOMAINS
+    en = [d for d in ALL_DOMAINS if d in _enabled(domains)]
+    if len(en) == len(_DOMAIN_RULES):
+        return ('- "d": 域，取值之一：' + " / ".join(en) + f"（只有这 {len(en)} 个）；\n"
+                "  无法归入任何域（通用知识问答/闲聊）时**不写 d**，由系统走通用兜底。")
+    vals = " / ".join(en)
+    return (f'- "d": 域，取值只能是：{vals}（只有这 {len(en)} 个）；\n'
+            "  内容不属于以上域（或通用知识问答/闲聊）时**不写 d**（也不写 vt/params），由系统走通用兜底。")
+
+
+def render_domain_rules(domains: tuple[str, ...] | None = None) -> str:
+    """【域判别】段：只列启用域；部分启用时追加"不在以上域 → 不写 d"兜底。"""
+    en = _enabled(domains)
+    if len(en) == len(_DOMAIN_RULES):
+        head = '【域判别——按内容本质选域，别只看"视频/播放"就归 vod】：'
+    else:
+        head = "【域判别——按内容本质选域，只能从下列域中选】："
+    lines = [head] + [t for d, t in _DOMAIN_RULES if d in en]
+    off = [_DOMAIN_HINT[d] for d, _ in _DOMAIN_RULES if d not in en]
+    if off:
+        lines.append(f"- 不属于以上域的请求（如{'、'.join(off)}）：**不写 d、vt、params**，"
+                     "只输出 {\"q\": <改写后子请求>}，由系统走通用兜底；严禁硬套到以上域的工具。")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# 锚例：仅定格式。参数形态按目录里的参数名来填。
+# 按域分组：每条锚例标注它用到的全部 vt，只有这些 vt 都出现在当前目录块里才注入，
+# 避免只启用部分域（如只配 children）时，锚例里的 vod/device 工具诱导模型选目录外的工具。
+# 顺序固定 → 同一域配置下前缀逐字节稳定（KV cache 复用）。
+# ---------------------------------------------------------------------------
+_ANCHOR_HEAD = "\n【锚例（仅定格式，内容不要照抄）】\n"
+
+_ANCHORS: list[tuple[tuple[str, ...], str]] = [
+    (("vod:vod_search_all",), """用户：2020年之后拍的电影
+[{"q":"搜索2020年之后上映的电影","d":"vod","vt":"vod:vod_search_all","params":{"action":"search","query":{"and":[{"field":"release_time","from":"20200101","to":"*"},{"field":"category","value":"电影"}]}}}]
+"""),
+    (("vod:vod_search_all", "device:numeric_adjust"), """用户：播放战狼2，顺便把音量调到30
 [{"q":"播放战狼2","d":"vod","vt":"vod:vod_search_all","params":{"action":"play","query":{"field":"title","value":"战狼2"}}},
  {"q":"把音量调到30","d":"device","vt":"device:numeric_adjust","params":{"object":"volume","value":"30"}}]
-
-用户：播放三体，跳到第十五分钟，音量调到8
+"""),
+    (("audio:audio_search", "device:playback_control", "device:numeric_adjust"), """用户：播放三体，跳到第十五分钟，音量调到8
 [{"q":"播放《三体》","d":"audio","vt":"audio:audio_search","params":{"action":"play"}},
  {"q":"跳到第十五分钟","d":"device","vt":"device:playback_control","params":{"operation":"跳转","object":"播放控制","value":"15分钟"}},
  {"q":"音量调到8","d":"device","vt":"device:numeric_adjust","params":{"operation":"设置","object":"音量","value":"8"}}]
-
-用户：搜索评分最高的胡歌演的电影，导演是谁
+"""),
+    (("vod:vod_search_all",), """用户：搜索评分最高的胡歌演的电影，导演是谁
 [{"q":"搜索评分最高的胡歌演的电影","d":"vod","vt":"vod:vod_search_all","params":{"action":"search","query":{"and":[{"field":"actor","value":"胡歌"},{"field":"category","value":"电影"}]},"sort":{"rate":{"order":"desc"}}}},
  {"q":"这一部电影的导演是谁","d":"vod"}]
-
-用户：搜索刘德华最近的电影，第三个的导演是谁
+"""),
+    (("vod:vod_search_all",), """用户：搜索刘德华最近的电影，第三个的导演是谁
 [{"q":"搜索刘德华最近的电影","d":"vod","vt":"vod:vod_search_all","params":{"action":"search","query":{"and":[{"field":"actor","value":"刘德华"},{"field":"category","value":"电影"}]},"sort":{"new":{"order":"desc"}}}},
  {"q":"搜索结果中第三部的导演是谁","d":"vod"}]
-
-用户：你好
+"""),
+    # children 格式锚例：只配 children 时，上面的 vod/device/audio 锚例全被过滤，靠这两条定格式。
+    (("children:educ_search_all",), """用户：播放小猪佩奇的动画片
+[{"q":"播放小猪佩奇的动画片","d":"children","vt":"children:educ_search_all","params":{"query":{"and":[{"or":[{"field":"role","value":"小猪佩奇"},{"field":"title","value":"小猪佩奇"}]},{"field":"content_type","value":"动画"}]}}}]
+"""),
+    (("children:fan_knowledge_agent",), """用户：汪汪队里的阿奇是什么狗
+[{"q":"汪汪队里的阿奇是什么狗","d":"children","vt":"children:fan_knowledge_agent","params":{}}]
+"""),
+    (("children:educ_search_all",), """用户：搜索熊出没的绘本，第二个的主角是谁
+[{"q":"搜索熊出没的绘本","d":"children","vt":"children:educ_search_all","params":{"query":{"and":[{"field":"title","value":"熊出没"},{"field":"children_second_genre","value":"绘本"}]}}},
+ {"q":"搜索结果中第二个的主角是谁","d":"children"}]
+"""),
+    ((), """用户：你好
 []
-"""
+"""),
+]
 
 
-def build_oneshot_prompt(catalog_block: str = "") -> str:
-    """一把出 system prompt：目录块非空时注入工具+参数目录，并追加锚例。
+def _has_tools(catalog_block: str, vts: tuple[str, ...]) -> bool:
+    """锚例用到的 vt 是否全部列在目录块里（目录块每工具一行以 `- 域:工具 |` 开头）。"""
+    return all(f"\n- {vt} |" in "\n" + catalog_block for vt in vts)
 
+
+def _vt_example(catalog_block: str) -> str:
+    """vt 字段说明里的示例 id：目录有 vod:vod_search_all 就用它（与历史 prompt 一致），否则取目录第一个工具。"""
+    if not catalog_block or _has_tools(catalog_block, ("vod:vod_search_all",)):
+        return "vod:vod_search_all"
+    for line in catalog_block.splitlines():
+        if line.startswith("- ") and " |" in line:
+            return line[2:line.index(" |")]
+    return "vod:vod_search_all"
+
+
+def render_anchors(catalog_block: str = "") -> str:
+    """按当前目录过滤锚例。目录为空时只剩不依赖工具的锚例（如问候 → []）。"""
+    return _ANCHOR_HEAD + "\n".join(t for vts, t in _ANCHORS if _has_tools(catalog_block, vts))
+
+
+def build_oneshot_prompt(catalog_block: str = "", domains: tuple[str, ...] | None = None) -> str:
+    """一把出 system prompt：注入启用域的域判别、工具+参数目录，并追加按目录过滤后的锚例。
+
+    domains 缺省取 HC_DOMAINS（domains.enabled_domains()）。
     随 query 变化的块（few-shot / 实体）由调用方追加在最末尾，保证前缀逐字节相同以复用 KV cache。
     """
-    base = ONESHOT_PROMPT
+    base = (ONESHOT_PROMPT
+            .replace("__DOMAIN_FIELD__", render_domain_field(domains))
+            .replace("__DOMAIN_RULES__", render_domain_rules(domains)))
+    base = base.replace("__VT_EXAMPLE__", _vt_example(catalog_block))
     if catalog_block:
         base = base.replace("__TOOLS__", catalog_block)
     else:
         # 目录为空（hcTools 未起/拉取失败）：仍可拆句定域，工具与参数留空由下游兜底。
         base = base.replace("【工具与参数目录】\n__TOOLS__\n",
                             "【工具与参数目录】（当前不可用：只填 q 与 d，tool/params 留空）\n")
-    return base + _ANCHORS
+    return base + render_anchors(catalog_block)
 
 
 # T1 续跑：把【待执行意图】用上一步真实结果改写成自包含 query，并**同时**给出 tool+params。
