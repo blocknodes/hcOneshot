@@ -721,7 +721,9 @@ def _steps_from_batch(batch: list[Intent],
     与 hcAgent `_build_steps` 同构，差异：tool/params 已由 LLM 直接给出（无 hcTools 跳），
     这里只做「兜底判定 + fan 契约规范化 + turnSlow 路由 + step 字段拼装」。
     """
-    turnslow_hits = _turnslow_steps(history)
+    # 兜底关掉时（HC_FALLBACK_ENABLED=0）整条兜底链都不参与：已发生的失败历史一律不看，
+    # 本轮该怎么发就怎么发；调用方随后把 stop/forceStop 置真，不再让 runtime 续跑。
+    turnslow_hits = _turnslow_steps(history) if get_settings().fallback_enabled else {}
     forced = False
     steps: list[dict[str, Any]] = []
     # 单意图（首轮、本批只有一条）→ retext/兜底 query 用【用户原句】；
@@ -1075,9 +1077,13 @@ async def build_response(req) -> dict[str, Any]:
     # matchId 绑定 / 兜底里用的 query 取【用户原句】（与 hcAgent 同口径：那里也传原始 query）。
     steps, force_stop = _steps_from_batch(batch, history=history,
                                           short_memory=short_memory, query=query)
+    # 兜底关闭（HC_FALLBACK_ENABLED=0）：不走兜底链，首轮一次出结果即收口。
+    # stop/forceStop 都置真 —— runtime 不会再发下一 tick，也就不会再有重试。
+    if not get_settings().fallback_enabled:
+        stop, force_stop = True, True
     # 胜负预测走真正的串行续跑：首轮只发 s1 并 stop=false；runtime 回传 toolHistory 后，
     # 状态机才发依赖 s1 的 fan_knowledge_agent(s2)。（与 hcAgent 同口径）
-    if not history and _arm_forecast_serial_plan(device_id, batch, steps, query):
+    elif not history and _arm_forecast_serial_plan(device_id, batch, steps, query):
         stop = False
     # 本轮 answer 摘要（各 step 的 retext）：供下一轮改写引用具体内容/序号。
     turn_answer = "；".join(s.get("retext") or "" for s in steps if s.get("retext"))
@@ -1093,7 +1099,8 @@ async def build_response(req) -> dict[str, Any]:
             "steps": steps,
         },
         "stop": stop,
-        # forceStop=异常强制终止（runtime 不可 override）：仅 turnSlow 兜底落到 qa 终点时为真。
+        # forceStop=异常强制终止（runtime 不可 override）：兜底落到 qa 终点时为真；
+        # 兜底整体关闭时恒为真（首轮即收口）。
         "forceStop": force_stop,
     }
     if is_dual_tab:

@@ -94,6 +94,7 @@ runtime 回传 `toolHistory` 后，同一 `deviceId` 触发续跑（一次 LLM �
 | `HC_MODEL` | `baseline` | 模型名（切 LoRA 时设 `lora1` 等） |
 | `HC_DOMAINS` | 空（全部域） | 只加载这些域，逗号分隔：`vod` / `children` / `education` / `music` / `audio` / `sports` / `device` |
 | `HC_DOMAINS_DIR` | `domains` | 域数据根目录（每域一份 catalog.json / fewshot.csv / entity.csv / entity_dict.csv / rules.csv） |
+| `HC_FALLBACK_ENABLED` | `1` | 失败兜底开关。`1`=工具失败时换同域模糊兜底、再失败收口问答；`0`=不走兜底链，首轮直接 `stop=true` + `forceStop=true` |
 | `HC_MAX_QUERY_LEN` | `2000` | query 长度上限（超限回结构化 error） |
 | `HC_MAX_PLAN_STEPS` | `6` | 单计划最多条数（`next_batch` 截断） |
 | `HC_PLAN_TRACE_TTL` | `300` | 串行状态（按 `deviceId` 存 plan）存活秒数 |
@@ -149,6 +150,24 @@ turnSlow 路由 + fan 契约规范化 + step 拼装（与 hcAgent `_build_steps`
   否则直接收口 `fan_knowledge_agent`，避免发一个目录里不存在的工具。
 
 数据文件的加载是**懒加载 + 缓存**（按文件路径为键）：改 `HC_DOMAINS` 后重启即生效。
+
+## 失败兜底
+
+工具返回失败时，同一 turn 内不重发原工具，按域换兜底工具；兜底工具也失败则收口到
+`fan_knowledge_agent` 并结束本轮。三类失败走同一条链路（`app/engine.py::_turnslow_steps`）：
+
+| 失败类型 | 判定 | reason |
+|---|---|---|
+| 接口拒收 | code 非 0/200（如 10003 参数不合法） | `REJECTED` |
+| 转慢 | `data.turnSlow` | 接口给的 reason，缺省 `NO_DATA` |
+| 已执行 | 检索类工具已返回 200 | `ALREADY_200` |
+
+同域映射：`vod → vod_fuzzy_search`、`children → educ_fuzzy_search`、`education → edu_fuzzy_search`；
+其余域直接收口 `fan_knowledge_agent`。设备控制等非检索工具不在其列 —— 它们的 200 表示
+已执行成功，重发会重复执行。目标域未在 `HC_DOMAINS` 里启用时也直接收口，避免发目录里没有的工具。
+
+**整体关闭**：`HC_FALLBACK_ENABLED=0` 时整条兜底链不参与 —— 失败历史一律忽略，本轮该发什么
+就发什么；同时把 `stop` 和 `forceStop` 都置真，首轮即收口，runtime 不会再发下一 tick。
 
 ## 已验证
 

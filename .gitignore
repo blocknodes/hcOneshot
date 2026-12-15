@@ -1,6 +1,7 @@
 # 运行产物
 logs/
 *.log
+.DS_*
 
 # Python
 __pycache__/

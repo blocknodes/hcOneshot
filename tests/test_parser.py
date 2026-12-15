@@ -558,6 +558,23 @@ def main() -> int:
                         _mse2[0]["toolName"] == "fan_knowledge_agent" and _mfe2 is True,
                         f"{_mse2[0]['toolName']} force={_mfe2}"))
 
+    # 兜底开关关闭（HC_FALLBACK_ENABLED=0）：失败历史一律不看，照常发本轮工具，不换兜底工具。
+    from app.config import get_settings as _gs_fb
+    _st0 = _gs_fb()
+    _fb_old = _st0.fallback_enabled
+    try:
+        _st0.fallback_enabled = False
+        _msr_off, _mfr_off = _steps_from_batch(_mb, history=_hist_rej("vod_search_all"))
+        results.append(case("兜底关闭：拒收后不换 fuzzy，仍发原工具",
+                            _msr_off[0]["toolName"] == "vod_search_all" and _mfr_off is False,
+                            f"{_msr_off[0]['toolName']} force={_mfr_off}"))
+        _mse_off, _ = _steps_from_batch(_mb, history=_hist_ok("vod_search_all"))
+        results.append(case("兜底关闭：200 后不换 fuzzy",
+                            _mse_off[0]["toolName"] == "vod_search_all",
+                            _mse_off[0]["toolName"]))
+    finally:
+        _st0.fallback_enabled = _fb_old
+
     # _tool_result_text：最新一步的候选优先，带「第N部」序号
     _tr = _tool_result_text([{"index": 1, "result": {"data": {"memoryData": [{"data": [
         {"mediaTitle": "功夫", "director": ["周星驰"], "doubanRate": "7.8"},

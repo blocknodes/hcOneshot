@@ -93,6 +93,13 @@ class Settings(BaseSettings):
     # 空目录重试 TTL（秒）：文件暂缺（如编译中）时不至于永久空目录。
     catalog_empty_ttl: float = 60.0
 
+    # ---- 失败兜底：关掉后不走兜底链，首轮直接 forceStop ----
+    # 1（默认）= 原行为：工具失败（拒收 / turnSlow / 已 200）时同 turn 内换同域模糊兜底，
+    #             兜底也失败才收口 fan_knowledge_agent。
+    # 0 = 不兜底：首轮响应直接 stop=true + forceStop=true，不再让 runtime 续跑下一 tick。
+    #             适合端上要求「一次出结果」、宁可空手也不多跑的场景。
+    fallback_enabled: bool = True
+
     # ---- 服务 ----
     max_query_len: int = 2000
 
