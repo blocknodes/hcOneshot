@@ -14,6 +14,11 @@
   python3 runtime_execute.py --device-id 6 "最近有啥好看的电影" "第三部导演是谁？他导过哪些电影" ...
   python3 tools/runtime_execute.py --json "query"
   python3 runtime_execute.py --csv-in a.csv b.csv   # 多个 csv 各自批跑，各写 <名>_runtime_out.csv
+
+--raw 模式（不经远端 runtime，直接 POST 本地 slowAgent poc 接口，只看计划 steps，不执行工具）:
+  python3 runtime_execute.py --raw "下一个"
+  python3 runtime_execute.py --raw --state '{"current_app":"audio"}' "下一个" "换一部"
+  python3 runtime_execute.py --raw --slow-agent-url http://localhost:6006 --json "听三体"
 """
 from __future__ import annotations
 
@@ -25,6 +30,7 @@ import re
 import secrets
 import sys
 import time
+import urllib.error
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -34,6 +40,11 @@ RUNTIME_URL = os.environ.get("HC_RUNTIME_URL", "http://10.18.217.60:30525/api/ru
 DEFAULT_FEATURE_CODE = "861003009000056000000505"
 DEFAULT_DEVICE_ID = 9900111205682291335156314657157449362655530101519471739595839462
 SSE_TIMEOUT = 90  # 单次 SSE 连接超时(秒)
+# --raw：本地 slowAgent poc 接口（app/main.py 的 POST /slowAgent/{poc_id}）。地址取 --slow-agent-url，
+# 不传时用本机 run.sh 的端口（HC_PORT，默认 8088）。
+RAW_DEFAULT_BASE = f"http://127.0.0.1:{os.environ.get('HC_PORT', '8088')}"
+RAW_POC_PATH = "/slowAgent/poc_local"
+RAW_TIMEOUT = 60
 
 # 真实电视终端请求上下文。retext / device / feature / tvMode / debug 等运行参数
 # 在 _run_runtime 中随后覆盖，确保 CLI 显式参数始终优先。
@@ -781,8 +792,89 @@ def run_batch(csv_in: str, csv_out: str, *, feature_code: str, random_each: bool
     return 0
 
 
+def _parse_state_arg(raw: str | None) -> dict[str, Any] | None:
+    """--state：JSON 对象，如 '{"current_app":"audio"}'；缺省 → None（请求里不带 state）。"""
+    if raw is None:
+        return None
+    try:
+        v = json.loads(raw)
+    except ValueError as exc:
+        raise ValueError(f"--state 不是合法 JSON: {exc}") from exc
+    if not isinstance(v, dict):
+        raise ValueError('--state 必须是 JSON 对象，如 \'{"current_app":"audio"}\'')
+    return v
+
+
+def _raw_url(slow_agent_url: str | None) -> str:
+    """--raw 的请求地址：只给了 host[:port]（如 http://localhost:6006）就补 /slowAgent/poc_local；
+    已带 /slowAgent/<poc_id> 路径的原样用。"""
+    base = (slow_agent_url or RAW_DEFAULT_BASE).rstrip("/")
+    return base if "/slowAgent/" in base else base + RAW_POC_PATH
+
+
+def _run_raw(query: str, *, url: str, device_id: int, client_sid: str | None, tv_mode: str,
+             state: dict[str, Any] | None, debug: bool,
+             print_params: bool = False) -> dict[str, Any]:
+    """直接 POST 本地 slowAgent poc 接口一次，返回 {retext, request, status, response, elapsed_ms, error}。"""
+    data: dict[str, Any] = {"query": query, "tvMode": tv_mode, "timestamp": int(time.time() * 1000)}
+    if state is not None:
+        data["state"] = state
+    if debug:
+        data["debug"] = True
+    payload = {"traceId": client_sid or TERMINAL_CONTEXT["clientsid"],
+               "deviceId": str(device_id), "deviceType": "tv", "data": data}
+    if print_params:
+        print(f"[raw] POST {url}\n{json.dumps(payload, ensure_ascii=False, indent=2)}", file=sys.stderr)
+    req = urllib.request.Request(url, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                                 method="POST", headers={"Content-Type": "application/json"})
+    out: dict[str, Any] = {"retext": query, "request": payload, "status": 0, "response": None,
+                           "elapsed_ms": 0, "error": ""}
+    started = time.perf_counter()
+    try:
+        with urllib.request.urlopen(req, timeout=RAW_TIMEOUT) as resp:
+            out["status"], body = resp.status, resp.read()
+    except urllib.error.HTTPError as exc:        # 400 等业务错误仍带 JSON body
+        out["status"], body = exc.code, exc.read()
+    except (urllib.error.URLError, OSError) as exc:
+        out["error"] = f"连接失败: {exc}（本地服务起了吗？./run.sh，或用 --slow-agent-url 指定地址）"
+        return out
+    finally:
+        out["elapsed_ms"] = round((time.perf_counter() - started) * 1000)
+    text = body.decode("utf-8", "replace")
+    try:
+        out["response"] = json.loads(text)
+    except ValueError:
+        out["response"], out["error"] = text, "响应不是 JSON"
+    return out
+
+
+def _show_raw(r: dict[str, Any]) -> None:
+    state = (r["request"]["data"] or {}).get("state")
+    print(f"query: {r['retext']}" + (f"   state: {json.dumps(state, ensure_ascii=False)}" if state else ""))
+    print(f"HTTP {r['status']}  {r['elapsed_ms']}ms")
+    if r["error"]:
+        print(f"错误: {r['error']}")
+        if not isinstance(r["response"], dict):
+            return
+    resp = r["response"]
+    if resp.get("code") not in (200, "200", None):
+        print(f"code={resp.get('code')} message={resp.get('message')}")
+    data = resp.get("data") or {}
+    steps = data.get("steps") or []
+    print(f"planType={data.get('planType')}  stop={resp.get('stop')}  steps={len(steps)}")
+    for s in steps:
+        dep = f"  dependsOn={s.get('dependsOn')}" if s.get("dependsOn") else ""
+        print(f"  [{s.get('id')}] {s.get('toolName')}  "
+              f"{json.dumps(s.get('parameters'), ensure_ascii=False)}{dep}")
+        if s.get("retext"):
+            print(f"       retext: {s['retext']}")
+    if data.get("debug") is not None or resp.get("debug") is not None:
+        print("debug: " + json.dumps(data.get("debug", resp.get("debug")), ensure_ascii=False)[:2000])
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("retext", nargs="*", default=None,
                         help="用户请求(可多个；同一 device_id 依序发送，多轮/串行会话延续)。"
                              "批处理模式(--csv-in)下忽略")
@@ -821,10 +913,24 @@ def main() -> int:
                         help="开启 enable_slow（默认行为）")
     parser.add_argument("--slow-agent-url", default=None,
                         help="透传给远端 runtime 的 slow_agent 回调地址(如 http://localhost:6006)；"
-                             "默认不传其在 payload 中缺失")
+                             "默认不传其在 payload 中缺失。"
+                             f"--raw 下即直连的接口地址(不带路径时补 {RAW_POC_PATH}；默认 {RAW_DEFAULT_BASE})")
     parser.add_argument("--json", dest="as_json", action="store_true",
                         help="以 JSON 输出(多轮为数组)")
+    parser.add_argument("--raw", action="store_true",
+                        help="不走远端 runtime，直接 POST 本地 slowAgent poc 接口，打印计划 steps（不执行工具）")
+    parser.add_argument("--state", default=None, metavar="JSON",
+                        help='--raw：data.state 终端状态，JSON 对象，如 \'{"current_app":"audio"}\'')
     args = parser.parse_args()
+
+    if args.state is not None and not args.raw:
+        parser.error("--state 只在 --raw 模式下使用")
+    try:
+        raw_state = _parse_state_arg(args.state)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.raw and args.csv_in:
+        parser.error("--raw 暂不支持 --csv-in 批处理")
 
     if args.device_id is not None:
         try:
@@ -883,6 +989,31 @@ def main() -> int:
         print("错误: 缺少 retext(用户请求) 或 --csv-in(批处理)", file=sys.stderr)
         parser.print_usage(file=sys.stderr)
         return 2
+
+    if args.raw:
+        # data.debug 只在显式 --debug 时带上（--raw 下 --debug 同时打印请求体）
+        raw_results = []
+        for i, retext in enumerate(retexts, 1):
+            if len(retexts) > 1 and not args.as_json:
+                print(f"\n{'=' * 24} 第 {i}/{len(retexts)} 轮: {retext} {'=' * 24}")
+            r = _run_raw(retext, url=_raw_url(args.slow_agent_url), device_id=device_id, client_sid=args.client_sid,
+                         tv_mode=args.tv_mode, state=raw_state, debug=args.print_sse_params,
+                         print_params=args.print_sse_params)
+            raw_results.append(r)
+            if not args.as_json:
+                _show_raw(r)
+        if args.as_json:
+            print(json.dumps(raw_results[0] if len(raw_results) == 1 else raw_results,
+                             ensure_ascii=False, indent=2))
+        if any(r["error"] or r["status"] != 200 for r in raw_results):
+            return 1
+        if args.expect_steps is not None:
+            last = raw_results[-1]["response"]
+            actual = len(((last or {}).get("data") or {}).get("steps") or []) if isinstance(last, dict) else 0
+            if actual != args.expect_steps:
+                print(f"\nFAIL: expected {args.expect_steps} steps (最后一轮), got {actual}", file=sys.stderr)
+                return 1
+        return 0
 
     results: list[dict[str, Any]] = []
     for i, retext in enumerate(retexts, 1):

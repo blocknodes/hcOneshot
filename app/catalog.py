@@ -5,7 +5,7 @@
 
 为什么需要精简
 --------------
-各工具完整 schema 共 56 个，含散文 description 时约 126k 字符 ≈ 36k token；
+各工具完整 schema 共 58 个，含散文 description 时约 126k 字符 ≈ 36k token；
 一把出要把「所有工具」塞进一个 prompt，必须瘦身。实测只保留
 「参数名 / 类型 / 必填 / enum / 子字段」后压到 ~5.3k 字符 ≈ 1.5k token（4%），
 再叠加各工具的用途说明（选工具要靠它，约 11k token），一把出 prompt 约 13k token。
@@ -40,6 +40,7 @@ SYSTEM_FILLED_PARAMS = frozenset({"retext"})
 #   fan_knowledge_agent.messages —— 引擎 rebuild_fan_params 本就由用户原句重建。
 _TOOL_FILLED: dict[str, frozenset[str]] = {
     "audio_search": frozenset({"query"}),
+    "audio_content_switch": frozenset({"query"}),
     "fan_knowledge_agent": frozenset({"messages"}),
 }
 
@@ -131,7 +132,7 @@ def param_names_for(domain: str, tool: str) -> set[str]:
 def domain_of_tool(tool: str) -> str:
     """由工具名反推唯一域；跨域重名（如 fan_knowledge_agent）或未知则返回 ""。
 
-    56 工具里 49 个名字全局唯一，parser 可据此在模型漏写 d 时补全，
+    58 工具里 51 个名字全局唯一，parser 可据此在模型漏写 d 时补全，
     避免把已选对的工具白白清空（fan 类 7 域重名，无法唯一判定，仍交下游）。
     """
     if not tool:
@@ -364,6 +365,8 @@ def _purpose(t: dict[str, Any]) -> str:
 _PURPOSE: dict[str, str] = {
     "audio:audio_search": "有声内容全文检索/起播（听书、评书、相声、广播剧、儿童故事）",
     "audio:audio_history": "有声收听历史（查看或从历史起播）",
+    "audio:audio_content_switch": "有声播放页内切换内容（换一部/下一部/听个别的，无明确目标时）",
+    "audio:audio_favorite": "有声收藏（打开收藏页=open，起播收藏内容=play）",
     "audio:fan_knowledge_agent": "有声内容知识问答",
     "children:educ_search_all": "少儿媒资结构化检索（动画/动漫/绘本/儿歌/早教，按片名、角色、分类等）",
     "children:educ_fuzzy_search": "少儿模糊/描述性检索（剧情、台词、画面、复杂描述，提不出明确槽位时）",
@@ -420,12 +423,75 @@ _PURPOSE: dict[str, str] = {
     "vod:fan_knowledge_agent": "影视知识问答（作品/人物属性、剧情疑问）",
 }
 
-_INDEX_HEAD = """【参数语法】query 为检索树：叶子 {"field":F,"value":V} 或 {"field":F,"values":[…],"operator":"and|or"}，
-范围叶子 {"field":F,"from":A,"to":B}（开放端填 "*"）；布尔节点 {"and":[…]} / {"or":[…]} / {"not":[…]} 可嵌套；field 只能取该工具列出的字段。
-sort 形如 {"hot":{"order":"desc"}}（键 rate/hot/new/play）。状态字段值为字符串，如 is_fee "0"=免费 "1"=付费。
-【时间格式】release_time 用 yyyyMMdd；sport_time 用 yyyyMMdd，sport_time_range 用 "yyyyMMdd HH:mm:ss"；
-vod_history 的观看时间写成 query 里的范围叶子 {"field":"time","from":"yyyy-MM-dd HH:mm:ss","to":"yyyy-MM-dd HH:mm:ss"}；
-其他 history 工具的 time 用 "yyyy-MM-dd HH:mm:ss TO yyyy-MM-dd HH:mm:ss"。字段详细取值见下文「相关工具详情 / 相似示例」（若有）。"""
+# 目录头：按当前目录里工具实际暴露的参数/字段逐行拼（只启用部分域时不出现别的域的字段说明）。
+# 全部域启用时与历史固定头逐字节一致。
+_HEAD_QUERY = ('【参数语法】query 为检索树：叶子 {"field":F,"value":V} 或 {"field":F,"values":[…],"operator":"and|or"}，\n'
+               '范围叶子 {"field":F,"from":A,"to":B}（开放端填 "*"）；布尔节点 {"and":[…]} / {"or":[…]} / {"not":[…]} 可嵌套；'
+               "field 只能取该工具列出的字段。")
+_HEAD_SORT = 'sort 形如 {"hot":{"order":"desc"}}（键 rate/hot/new/play）。'
+_HEAD_STATUS = '状态字段值为字符串，如 is_fee "0"=免费 "1"=付费。'
+_HEAD_RELEASE = "release_time 用 yyyyMMdd"
+_HEAD_SPORT = 'sport_time 用 yyyyMMdd，sport_time_range 用 "yyyyMMdd HH:mm:ss"'
+_HEAD_VOD_HISTORY = ('vod_history 的观看时间写成 query 里的范围叶子 '
+                     '{"field":"time","from":"yyyy-MM-dd HH:mm:ss","to":"yyyy-MM-dd HH:mm:ss"}')
+_HEAD_HISTORY = 'history 工具的 time 用 "yyyy-MM-dd HH:mm:ss TO yyyy-MM-dd HH:mm:ss"'
+# audio_history.time 由模型填相对时间短语、引擎换算（app/audio_time.py）
+_HEAD_AUDIO_HISTORY = 'audio_history 的 time 照抄原话里的相对时间短语（如 "昨天晚上" "上周" "最近一周" "这几天"），不要写日期，系统按当前时间换算'
+_HEAD_TAIL = "字段详细取值见下文「相关工具详情 / 相似示例」（若有）。"
+
+
+def _exposed_names(t: dict[str, Any]) -> tuple[set[str], set[str]]:
+    """工具展示给模型的顶层参数名、以及 query 检索树里可用的 field 名。"""
+    props, defs = _schema_parts(t.get("parameters") or {})
+    drop = system_filled(t.get("tool", ""))
+    params = {p for p in props if p not in drop}
+    fields: set[str] = set()
+    if "query" in params:
+        for c, node in defs.items():
+            if c.endswith("FieldCondition"):
+                fields.update(n for n, _ in _field_options(node if isinstance(node, dict) else {}))
+    return params, fields
+
+
+def render_index_head(items: list[dict[str, Any]]) -> str:
+    """目录头（参数语法 + 时间格式），只保留当前目录里用得到的行；都用不到返回空串。"""
+    params: set[str] = set()
+    fields: set[str] = set()
+    has_vod_history = False
+    has_history_time = False
+    has_audio_history = False
+    for t in items:
+        p, f = _exposed_names(t)
+        params |= p
+        fields |= f
+        if t.get("id") == "vod:vod_history":
+            has_vod_history = "query" in p
+        elif t.get("id") == "audio:audio_history":
+            has_audio_history = "time" in p
+        elif "time" in p:
+            has_history_time = True
+
+    lines: list[str] = []
+    if "query" in params:
+        lines.append(_HEAD_QUERY)
+        extra = (_HEAD_SORT if "sort" in params else "") + (_HEAD_STATUS if "is_fee" in fields else "")
+        if extra:
+            lines.append(extra)
+
+    first = [s for s, on in ((_HEAD_RELEASE, "release_time" in fields),
+                             (_HEAD_SPORT, "sport_time" in fields or "sport_time_range" in fields)) if on]
+    segs = ["；".join(first)] if first else []
+    if has_vod_history:
+        segs.append(_HEAD_VOD_HISTORY)
+    if has_history_time:
+        segs.append(("其他 " if has_vod_history else "") + _HEAD_HISTORY)
+    if has_audio_history:
+        segs.append(_HEAD_AUDIO_HISTORY)
+    if segs:
+        lines.append("【时间格式】" + "；\n".join(segs) + "。" + _HEAD_TAIL)
+    elif lines:
+        lines[-1] += _HEAD_TAIL
+    return "\n".join(lines)
 
 
 def _sig_l4(schema: dict[str, Any], drop: frozenset[str]) -> str:
@@ -471,7 +537,8 @@ def render_oneshot_block() -> str:
     for t in items:
         by_domain.setdefault(t["domain"], []).append(t)
     seen: Seen = {}
-    lines: list[str] = [_INDEX_HEAD]
+    head = render_index_head(items)
+    lines: list[str] = [head] if head else []
     for dom in sorted(by_domain):
         lines.append(f"【{dom}】")
         lines.extend(render_tool_block_l4(t, seen) for t in by_domain[dom])

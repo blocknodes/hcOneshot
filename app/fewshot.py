@@ -81,7 +81,7 @@ _RLIB_PATH = ""
 
 
 def _rule_lib() -> list[dict] | None:
-    """规则库：合并各启用域的 domains/<域>/rules.csv（列 id,domain,priority,match,require,exclude,entity,text）。
+    """规则库：合并各启用域的 domains/<域>/rules.csv（列 id,domain,priority,match,require,exclude,entity,text[,state]）。
 
     关闭（HC_FEWSHOT_RULES_ENABLED=0）或一行都没读到 → None，调用方退回内置 _RULES。
     """
@@ -91,7 +91,8 @@ def _rule_lib() -> list[dict] | None:
     paths = domains.enabled_paths("rules.csv")
     if not paths:
         return None
-    key = ",".join(str(p) for p in paths)
+    s = get_settings()
+    key = ",".join(str(p) for p in paths) + f"|keep_eval={s.fewshot_keep_eval_seeds}|{s.fewshot_eval_holdout}"
     with _LOCK:
         if _RLIB is None or _RLIB_PATH != key:
             try:
@@ -103,6 +104,7 @@ def _rule_lib() -> list[dict] | None:
                                      "require": re.compile(r["require"]) if r.get("require") else None,
                                      "exclude": re.compile(r["exclude"]) if r.get("exclude") else None,
                                      "entity": {t for t in (r.get("entity") or "").split("|") if t},
+                                     "state": _parse_rule_state(r.get("state") or ""),
                                      "text": r["text"].strip()})
                 _RLIB, _RLIB_PATH = sorted(rows, key=lambda x: x["priority"]), key
                 logger.info("规则库载入：%s（%d 条）", key, len(rows))
@@ -112,9 +114,33 @@ def _rule_lib() -> list[dict] | None:
     return _RLIB
 
 
+# 终端状态（data.state，如 {"current_app":"audio"}）：规则库 state 列据此门控。由 engine 按请求设置。
+_STATE: contextvars.ContextVar[dict[str, str]] = contextvars.ContextVar("fewshot_state", default={})
+
+
+def set_state(state: dict[str, str]) -> None:
+    _STATE.set(dict(state or {}))
+
+
+def _parse_rule_state(raw: str) -> dict[str, str]:
+    """规则 state 列：「k=v」，多个条件用 & 连接，全部满足才触发；空 = 不看状态。"""
+    out: dict[str, str] = {}
+    for part in (raw or "").split("&"):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            if k.strip():
+                out[k.strip()] = v.strip()
+    return out
+
+
+def _state_ok(need: dict[str, str]) -> bool:
+    cur = _STATE.get()
+    return all(cur.get(k) == v for k, v in need.items())
+
+
 def matched_rules(query: str) -> list[str]:
     """命中的规则 id（按优先级，最多 fewshot_rules_max 条）。触发：正则 match 命中，或实体词典命中 entity 类型；
-    require 须同时命中；exclude 命中则不触发。"""
+    require 须同时命中；exclude 命中则不触发；state 列非空时终端状态须全部吻合。"""
     lib = _rule_lib()
     if lib is None:
         return []
@@ -124,6 +150,8 @@ def matched_rules(query: str) -> list[str]:
     for r in lib:
         hit = bool(r["match"] and r["match"].search(query)) or bool(r["entity"] & etypes)
         if not hit or (r["require"] and not r["require"].search(query)) or (r["exclude"] and r["exclude"].search(query)):
+            continue
+        if r["state"] and not _state_ok(r["state"]):
             continue
         out.append(r)
     return [r["id"] for r in out[: get_settings().fewshot_rules_max]]
@@ -163,7 +191,12 @@ class _Index:
         self.docs: list[dict] = []
         paths = path if isinstance(path, (list, tuple)) else [path]
         rows = (r for p in paths for r in csv.DictReader(open(p, encoding="utf-8-sig")))
+        holdout = _eval_holdout()
+        self.held_out = 0
         for r in rows:
+            if holdout and _nq(r.get("seed_query") or r.get("query") or "") in holdout:
+                self.held_out += 1
+                continue
             d = _DOMAIN.get((r.get("domain") or "").strip())
             tool = _TOOL_ALIAS.get((r.get("tool") or "").strip(), (r.get("tool") or "").strip())
             q = (r.get("query") or "").strip()
@@ -178,6 +211,8 @@ class _Index:
             # seed：同一种子的改写家族共用，检索时每个家族只取一条（缺列时退化为 query 本身）
             self.docs.append({"q": q, "qn": _nq(q), "seed": _nq(r.get("seed_query") or q),
                               "pattern": (r.get("pattern") or "").strip(),
+                              # state 列（同 rules.csv：「k=v」用 & 连接）：非空时仅在终端状态吻合时可被检索
+                              "state": _parse_rule_state(r.get("state") or ""),
                               "text": f"用户：{q}\n{json.dumps(plan, ensure_ascii=False, separators=(',', ':'))}"})
         self.tf = [collections.Counter(_tok(d["q"])) for d in self.docs]
         self.len = [sum(t.values()) for t in self.tf]
@@ -208,6 +243,9 @@ class _Index:
                 continue
             if s < min_score:
                 break
+            need = self.docs[i].get("state")
+            if need and not _state_ok(need):      # 带 state 的示例（如有声 APP 内「下一集」）只在该状态下出现
+                continue
             seed = self.docs[i].get("seed") or self.docs[i]["qn"]
             if seed in seeds:                     # 同一种子的改写只留分数最高的一条，避免 top-k 被同义句占满
                 continue
@@ -234,6 +272,19 @@ class _Index:
 
 _IDX: _Index | None = None
 _IDX_PATH = ""
+
+
+def _eval_holdout() -> set[str]:
+    """fewshot_keep_eval_seeds=false 时，返回要从库里剔除的 seed（评测集 query 列，归一后）；保留或读不到时为空集。"""
+    s = get_settings()
+    if s.fewshot_keep_eval_seeds or not s.fewshot_eval_holdout:
+        return set()
+    try:
+        with open(s.fewshot_eval_holdout, encoding="utf-8-sig") as f:
+            return {_nq(r.get("query") or "") for r in csv.DictReader(f)} - {""}
+    except OSError as exc:
+        logger.warning("few-shot 评测剔除文件读取失败（按保留处理）：%s", exc)
+        return set()
 _LOCK = threading.Lock()
 
 
@@ -535,13 +586,14 @@ def _index() -> _Index | None:
     paths = _lib_paths()
     if not paths:
         return None
-    key = ",".join(str(p) for p in paths)
+    s = get_settings()
+    key = ",".join(str(p) for p in paths) + f"|keep_eval={s.fewshot_keep_eval_seeds}|{s.fewshot_eval_holdout}"
     with _LOCK:
         if _IDX is None or _IDX_PATH != key:
             try:
                 _IDX = _Index(paths)
                 _IDX_PATH = key
-                logger.info("few-shot 库载入：%s（%d 条）", key, len(_IDX.docs))
+                logger.info("few-shot 库载入：%s（%d 条，剔除评测 seed 家族 %d 条）", key, len(_IDX.docs), _IDX.held_out)
             except (OSError, csv.Error) as exc:
                 logger.warning("few-shot 库载入失败（降级为无示例）：%s", exc)
                 return None

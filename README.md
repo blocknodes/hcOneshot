@@ -18,15 +18,15 @@ hcAgent 走「hcAgent T0 选 vt → hcTools pinned 填参」两跳，hcOneshot �
 | 单步调用次数 | 2（T0 计划 + hcTools 填参） | **1** |
 | 运行时依赖 | hcTools 在线（否则参数空转） | **无**（自包含） |
 | 错误传播 | T0 选错 vt（线上 22.6%）→ 填参再准也废 | 无跨跳传播，路由与填参联合决策 |
-| 参数量 | 每次只谈一个工具（极聚焦） | 56 工具同屏 |
+| 参数量 | 每次只谈一个工具（极聚焦） | 58 工具同屏 |
 | 对外契约 | `POST /slowAgent/{poc_id}` | **同名同形**，可直接替换 |
 
 单步计划占线上 98.7%（5354/5423），故"一把出"的多步负担本就很小。
 
 ## 目录瘦身（关键）
 
-hcTools 56 个工具的完整 schema 共 **126k 字符 ≈ 36k token**，直接塞 prompt 不可行。
-`app/catalog.py` 编译成「用途首句 + 必填/可选参数记号」：
+本仓库 58 个工具的完整 schema 共 **137233 字符 ≈ 39k token**，直接塞 prompt 不可行。
+`app/catalog.py` 编译成「用途短句 + 必填/可选参数记号」：
 
 ```
 - vod:vod_search_all：影视媒资组合式搜索与起播工具(vod_search_all)。
@@ -34,7 +34,7 @@ hcTools 56 个工具的完整 schema 共 **126k 字符 ≈ 36k token**，直接�
     可选: sort{rate,hot,new,play}
 ```
 
-**实测 8912 字符（原 schema 126k 的 7.1%），估算 ~3.6k token。**
+**实测 6938 字符（完整 schema 137233 字符的 5.1%），估算 ~2.8k token。**
 
 > 工具清单以 `load_domains()` 为准：各域 `__init__.py` 会在 `schema.json` 之外追加
 > `fan_knowledge_agent`（每域一个，共 7 个），只扫 `schema.json` 会漏成 49 个。
@@ -171,7 +171,7 @@ turnSlow 路由 + fan 契约规范化 + step 拼装（与 hcAgent `_build_steps`
 
 ## 已验证
 
-- 服务起停正常，目录 56 工具加载，`GET /health` 返回 `catalog_tools: 56`。
+- 服务起停正常，目录 58 工具加载，`GET /health` 返回 `catalog_tools: 58`。
 - **slowAgent 两 tick 实跑**（假网关，验证续跑状态机）：
   - 第 1 tick（`deviceId=dev1`，无 toolHistory）→ 只发 `s1`（`vod_search_all`），`stop=false`，plan 暂存。
   - 第 2 tick（同 `deviceId`，回传 `toolHistory`[s1 候选媒资]）→ 发 `s2`

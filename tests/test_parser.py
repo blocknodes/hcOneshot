@@ -85,8 +85,8 @@ def main() -> int:
                     f"httpx.get 调用={_calls}" if _calls else "")]
     st = block_stats()
     results += [
-        case("工具数=56(49+schema外7个fan)", st["tools"] == 56, str(st)),
-        case("索引版：56 个工具、全部参数名与检索字段名都在", _index_complete()),
+        case("工具数=58(51+schema外7个fan)", st["tools"] == 58, str(st)),
+        case("索引版：58 个工具、全部参数名与检索字段名都在", _index_complete()),
         case("索引版：catalog 每个工具都有人工用途短句（新增工具须补 _PURPOSE）",
              all(t["id"] in _cat._PURPOSE for t in _cat.tools()) and len(_cat._PURPOSE) == len(_cat.tools()),
              str(sorted({t["id"] for t in _cat.tools()} ^ set(_cat._PURPOSE)))),

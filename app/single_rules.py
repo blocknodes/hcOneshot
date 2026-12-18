@@ -235,9 +235,7 @@ def patch(query: str, domain: str, tool: str, params: dict[str, Any] | None,
     d = domain or _dom(tool)
     if not tool or tool == "fan_knowledge_agent":
         return domain, tool, params
-    if tool == "audio_history" and "上周" in query and isinstance(params.get("time"), str):
-        mon = (now - datetime.timedelta(days=now.weekday() + 7)).date()
-        params["time"] = f"{mon} 00:00:00 TO {mon + datetime.timedelta(days=6)} 23:59:59"
+    # audio_history.time 的「上周」等相对短语改由 engine 统一换算（app/audio_time.py），这里不再特判。
     new_tool = _qa(query, d, tool)
     if new_tool != tool:
         return domain, new_tool, {}

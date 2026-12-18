@@ -86,6 +86,8 @@ class SlowData(BaseModel):
     toolList: list[Any] | None = Field(default_factory=list)
     timestamp: str | int | float | None = None
     debug: bool | None = None
+    # 终端当前状态，如 {"current_app":"audio"}（有声 APP 已打开）；也接受该对象的 JSON 文本。可缺省。
+    state: dict[str, Any] | str | None = None
 
     model_config = {"extra": "allow"}
 

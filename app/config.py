@@ -46,6 +46,10 @@ class Settings(BaseSettings):
     fewshot_min_score: float = 4.0
     # 检索时排除与本轮 query 完全相同的库条目（评测时防止直接命中本题金标）
     fewshot_exclude_self: bool = True
+    # 评测集 seed 家族是否留在 few-shot 库：true（默认）= 保留；false = 载入时剔除
+    #   seed_query 出现在 fewshot_eval_holdout 文件 query 列里的整个改写家族（防止评测题的改写句被检索命中）。
+    fewshot_keep_eval_seeds: bool = True
+    fewshot_eval_holdout: str = str(_BASE / "benchmark" / "data" / "iter1" / "iter1_eval.csv")
     # 多意图 few-shot（需 fewshot_enabled）：query 按连接词切出 ≥2 个子句时，改为注入
     #   多意图拆单提示 + 多意图库整句 top-k 示例 + 每个子句从单意图库检 top-k 示例。
     # 库固定为 domains/shared/multi.csv，按「示例涉及的域全在 HC_DOMAINS 内」过滤。置空关闭。

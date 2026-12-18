@@ -140,6 +140,35 @@ def _now_line(ts: Any = None) -> str:
     return f"当前时间：{d:%Y-%m-%d %H:%M} 星期{_WEEKDAY[d.weekday()]}（北京时间）"
 
 
+# 终端状态（data.state，如 {"current_app":"audio"}）：与当前时间同理放 user message；
+# 同时交给 fewshot 门控规则库里带 state 列的口径提示（如有声 APP 内「下一个」→ audio_content_switch）。
+_REQ_STATE: contextvars.ContextVar[dict[str, str]] = contextvars.ContextVar("hc_req_state", default={})
+_APP_LABEL = {"audio": "有声 APP 已打开"}
+
+
+def _parse_state(raw: Any) -> dict[str, str]:
+    """data.state → {str: str}。接受对象或其 JSON 文本；非法/缺省 → {}。只保留标量值。"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            logger.warning("data.state 不是合法 JSON，已忽略：%r", raw[:200])
+            return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(k): str(v).strip() for k, v in raw.items()
+            if isinstance(v, (str, int, float)) and not isinstance(v, bool) and str(v).strip()}
+
+
+def _state_line(state: dict[str, str] | None = None) -> str:
+    """渲染「当前应用」行，如 `当前应用：audio（有声 APP 已打开）`；无 current_app 返回空串。"""
+    app = (state if state is not None else _REQ_STATE.get()).get("current_app", "")
+    if not app:
+        return ""
+    label = _APP_LABEL.get(app)
+    return f"当前应用：{app}（{label}）" if label else f"当前应用：{app}"
+
+
 def _mt_get(device_id: str) -> list[dict[str, str]]:
     """返回该 device 的有效对话历史（每轮 {"q":…,"a":…}），空或超时返回 []。"""
     if not device_id:
@@ -800,6 +829,12 @@ def _steps_from_batch(batch: list[Intent],
             params = multi_rules.normalize_params(
                 tool_name, params, (it.src if single else (it.query or it.src)) or query)
 
+        # audio_history.time：模型填相对时间短语（「昨天晚上」「最近一周」），按请求时间换算成
+        # "yyyy-MM-dd HH:mm:ss TO yyyy-MM-dd HH:mm:ss"；已是范围或认不出的原样下发。
+        if tool_name == "audio_history" and isinstance(params, dict) and isinstance(params.get("time"), str):
+            from . import audio_time
+            params = {**params, "time": audio_time.resolve(params["time"], _now_dt(_REQ_TS.get()))}
+
         # 串行预测第二步：把上一步结果写入 current_media（与 hcAgent 同口径）。
         if it.include_tool_result and it.tool_result:
             params = dict(params) if isinstance(params, dict) else {}
@@ -859,7 +894,8 @@ class TraceStateMachine:
 
     async def _plan(self, query: str, has_history: bool = False,
                     weak_hint: str = "") -> Plan:
-        user = f"{_now_line(_REQ_TS.get())}\n用户请求：{query}"
+        sl = _state_line()
+        user = _now_line(_REQ_TS.get()) + (f"\n{sl}" if sl else "") + f"\n用户请求：{query}"
         if weak_hint:
             user += f"\n【判定提示】{weak_hint}"
         block = _catalog_block()
@@ -1049,6 +1085,9 @@ async def build_response(req) -> dict[str, Any]:
     device_id = req.deviceId or ""
     # 本请求的时间基准（data.timestamp）：供首轮/续跑 prompt 的「当前时间」行使用。
     _REQ_TS.set(getattr(req.data, "timestamp", None))
+    # 终端状态（data.state）：首轮 user message 的「当前应用」行 + 规则库 state 门控。
+    _REQ_STATE.set(_parse_state(getattr(req.data, "state", None)))
+    fewshot.set_state(_REQ_STATE.get())
 
     history = req.data.toolHistory or []
     short_memory = (req.data.memory.shortMemory if req.data.memory else None) or []
